@@ -22,7 +22,7 @@ namespace Agentivity.Host.Settings;
 /// </summary>
 public static class WorkspaceExportEndpoints
 {
-    // What never leaves: what opens a door, and what belongs to the platform (the licence, the marks of a take-over).
+    // What never leaves: what opens a door, and what belongs to the platform (the marks of a take-over).
     private static readonly HashSet<string> Left = new(StringComparer.OrdinalIgnoreCase)
     {
         "session", "api-key", "password-reset", "invitation", "credential.key", "instance-setting",

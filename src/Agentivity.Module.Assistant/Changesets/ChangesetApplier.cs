@@ -3,6 +3,9 @@ using System.Text.Json.Nodes;
 using Agentivity.Domain.Team;
 using Agentivity.Infrastructure.Agentic;
 using Agentivity.Infrastructure.Core.Json;
+using Agentivity.Infrastructure.Hosting;
+using Agentivity.Infrastructure.Identity;
+using Agentivity.Infrastructure.Templates;
 using Agentivity.Infrastructure.Repository.Entities;
 using Agentivity.Infrastructure.Workflows;
 using Agentivity.Module.Assistant.Operations;
@@ -19,9 +22,17 @@ public sealed record SaveOutcome(bool Saved, IReadOnlyList<SavedEntity> Entities
 
 /// <summary>
 /// Writes a changeset into the workspace. This is the one place where the saved workspace changes, and it only runs when the
-/// person asks for it. Everything is checked and turned into typed entities before anything is written.
+/// person asks for it. Everything is checked and turned into typed entities before anything is written. The tables come first,
+/// so that what reads them finds them; the schedules last, in the name of the person who saves, once what they start exists.
 /// </summary>
-public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows, IEntityRepository<AgentEntity> agents, IEntityRepository<TeamEntity> teams, IEntityLookup lookup)
+public sealed class ChangesetApplier(
+    IEntityRepository<WorkflowEntity> workflows,
+    IEntityRepository<AgentEntity> agents,
+    IEntityRepository<TeamEntity> teams,
+    IEntityLookup lookup,
+    ITemplateDataTableSink? tables = null,
+    IScheduleBook? schedules = null,
+    Microsoft.AspNetCore.Http.IHttpContextAccessor? http = null)
 {
     private const string SolutionTag = "solution";
 
@@ -34,7 +45,12 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
             return new SaveOutcome(false, [], [], [], "There is nothing to save.");
 
         var issues = (await validator.ValidateAsync(changeset, cancellationToken).ConfigureAwait(false)).Where(i => i.EntityId is null || selected.Any(s => string.Equals(s.Id, i.EntityId, StringComparison.OrdinalIgnoreCase))).ToList();
-        if (issues.Any(i => i.Severity == IssueSeverity.Error))
+        // Everything of the work is checked, so a defect in a neighbour is seen; only what this save writes can stop it. An
+        // entity that was opened and never touched is not the person's work here: its own defects are said, not held against them.
+        var written = selected.Where(e => e.IsChanged).Select(e => e.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // A value still to fill in (a connection added later) does not stop it: it is completed in the Studio.
+        if (issues.Any(i => i.BlocksSave && (i.EntityId is null || written.Contains(i.EntityId))))
             return new SaveOutcome(false, [], issues, [], "The changeset has errors that must be fixed before it can be saved.");
 
         // A selection must be self-sufficient: a team saved without the agent it needs would be broken in the workspace.
@@ -45,8 +61,9 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
         var conflicts = new List<SaveConflict>();
         foreach (var entity in selected.Where(e => e.State is EntityStates.Modified or EntityStates.Deleted))
         {
-            // What was only opened cannot be in conflict: nothing of it is written.
-            if (entity.State == EntityStates.Modified && entity.BaseFingerprint is not null && Fingerprint.Of(entity.Draft) == entity.BaseFingerprint)
+            // What was only opened cannot be in conflict: nothing of it is written. A schedule or a webhook made before is not
+            // an entity of the library: the Triggers page keeps it, and says itself when it is no longer there.
+            if (!entity.IsChanged || entity.Kind is EntityKinds.Schedule or EntityKinds.Webhook)
                 continue;
 
             var live = await lookup.GetAsync(entity.Id, cancellationToken).ConfigureAwait(false);
@@ -59,12 +76,22 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
         if (conflicts.Count > 0 && !force)
             return new SaveOutcome(false, [], issues, conflicts, "The workspace changed since the draft was started. Review, or save anyway.");
 
+        // What the edition cannot save is said before anything is written.
+        if (selected.Any(e => e.Kind == EntityKinds.DataTable && e.State == EntityStates.Created) && tables is null)
+            return new SaveOutcome(false, [], issues, conflicts, "This workspace has no Data Tables: the tables of this work cannot be saved. Nothing was saved.");
+        if (selected.Any(e => e.Kind == EntityKinds.Schedule && e.State == EntityStates.Created) && schedules is not { Offered: true })
+            return new SaveOutcome(false, [], issues, conflicts, "This workspace has no Schedules: the schedules of this work cannot be saved. Nothing was saved.");
+        if (selected.Any(e => e.Kind == EntityKinds.Webhook && e.State == EntityStates.Created) && schedules is not { WebhooksOffered: true })
+            return new SaveOutcome(false, [], issues, conflicts, "This workspace has no webhooks: the webhooks of this work cannot be saved. Nothing was saved.");
+        if (selected.FirstOrDefault(e => e.Kind == EntityKinds.Webhook && e.State == EntityStates.Modified && e.IsChanged) is { } changedHook)
+            return new SaveOutcome(false, [], issues, conflicts, $"The webhook '{changedHook.Name}' was saved before: it is changed on the Triggers page, its address staying the same. Nothing was saved.");
+
         // Everything becomes a typed entity before the first write.
         var prepared = new List<Prepared>();
-        foreach (var entity in selected.Where(e => e.State != EntityStates.Deleted))
+        foreach (var entity in selected.Where(e => e.State != EntityStates.Deleted && !EntityKinds.IsAsset(e.Kind)))
         {
             // Opened and never touched: it is in the work to be read, there is nothing of it to write back.
-            if (entity.State == EntityStates.Modified && entity.BaseFingerprint is not null && Fingerprint.Of(entity.Draft) == entity.BaseFingerprint)
+            if (!entity.IsChanged)
                 continue;
 
             try
@@ -81,6 +108,9 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
         // is found, or made, in each tree that receives something new, before the first entity is written.
         var agenticFolder = changeset.FolderId;
         var workflowFolder = changeset.WorkflowFolderId;
+        // Nothing chosen, and the work changes a solution already saved: what is new goes into the folder where that one is.
+        if (changeset.DestinationPath is null && agenticFolder is null && workflowFolder is null && (prepared.Any(p => p.Entity.State == EntityStates.Created) || selected.Any(e => e.Kind == EntityKinds.DataTable && e.State == EntityStates.Created)))
+            changeset.DestinationPath = await WhereTheSolutionIsAsync(changeset, cancellationToken).ConfigureAwait(false);
         if (changeset.DestinationPath is { } path)
         {
             var news = prepared.Where(p => p.Entity.State == EntityStates.Created).ToList();
@@ -97,6 +127,21 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
 
         var created = new List<ChangesetEntity>();
         var saved = new List<SavedEntity>();
+
+        // The tables, before what reads them; in the place chosen for the solution, their library following the same path.
+        foreach (var table in selected.Where(e => e.Kind == EntityKinds.DataTable && e.State == EntityStates.Created))
+        {
+            var entry = JsonDocument.Parse(table.Draft.ToJsonString()).RootElement.Clone();
+            if (await tables!.CreateAsync(new TemplateDataTable(table.Id, table.Name, entry, [], changeset.DestinationPath), cancellationToken).ConfigureAwait(false) is { } error)
+            {
+                await RollBackAsync(created, cancellationToken).ConfigureAwait(false);
+                return new SaveOutcome(false, [], issues, conflicts, $"The table '{table.Name}' could not be saved: {error} Nothing was saved.");
+            }
+
+            created.Add(table);
+            saved.Add(new SavedEntity(table.Id, table.Kind, table.Name, table.State));
+        }
+
         foreach (var item in prepared.OrderBy(p => Rank(p.Entity.Kind)))
         {
             var folder = item.Entity.State != EntityStates.Created ? null : item.Entity.Kind == EntityKinds.Workflow ? workflowFolder : agenticFolder;
@@ -119,10 +164,61 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
             saved.Add(new SavedEntity(item.Entity.Id, item.Entity.Kind, item.Entity.Name, item.Entity.State));
         }
 
+        // The schedules, once what they start exists, in the name of the person who saves: they run with that person's rights.
+        var by = Caller.From(http?.HttpContext?.User) ?? Caller.LocalOwner;
+        foreach (var schedule in selected.Where(e => e.Kind == EntityKinds.Schedule && e.State == EntityStates.Created))
+        {
+            var (madeId, problem) = await schedules!.CreateAsync(OutlineOf(schedule), by, cancellationToken).ConfigureAwait(false);
+            if (madeId is null)
+            {
+                await RollBackAsync(created, cancellationToken).ConfigureAwait(false);
+                return new SaveOutcome(false, [], issues, conflicts, $"The schedule '{schedule.Name}' could not be saved: {problem} What had been created was removed again.");
+            }
+
+            // The schedule is kept under the id the Schedules page gave it: the work goes on with that one.
+            created.Add(new ChangesetEntity { Id = madeId, Kind = EntityKinds.Schedule, Name = schedule.Name });
+            saved.Add(new SavedEntity(madeId, schedule.Kind, schedule.Name, schedule.State));
+            schedule.Id = madeId;
+        }
+
+        // A schedule made by an earlier save and changed since in the work is changed, never made again.
+        foreach (var schedule in selected.Where(e => e.Kind == EntityKinds.Schedule && e.State == EntityStates.Modified && e.IsChanged))
+        {
+            if (await schedules!.ChangeAsync(schedule.Id, OutlineOf(schedule), cancellationToken).ConfigureAwait(false) is { } problem)
+            {
+                await RollBackAsync(created, cancellationToken).ConfigureAwait(false);
+                return new SaveOutcome(false, [], issues, conflicts, $"The schedule '{schedule.Name}' could not be changed: {problem} What had been created was removed again.");
+            }
+
+            saved.Add(new SavedEntity(schedule.Id, schedule.Kind, schedule.Name, schedule.State));
+        }
+
+        // The webhooks the same way: their address is made when they are, and shown on the Triggers page.
+        foreach (var webhook in selected.Where(e => e.Kind == EntityKinds.Webhook && e.State == EntityStates.Created))
+        {
+            var outline = new WebhookOutline(
+                webhook.Name,
+                webhook.Draft["targetKind"]?.GetValue<string>() ?? "",
+                webhook.Draft["targetId"]?.GetValue<string>() ?? "",
+                webhook.Draft["input"]?.GetValue<string>() ?? "",
+                webhook.Draft["check"]?.GetValue<string>() ?? "secret");
+            var (madeId, problem) = await schedules!.CreateWebhookAsync(outline, by, cancellationToken).ConfigureAwait(false);
+            if (madeId is null)
+            {
+                await RollBackAsync(created, cancellationToken).ConfigureAwait(false);
+                return new SaveOutcome(false, [], issues, conflicts, $"The webhook '{webhook.Name}' could not be saved: {problem} What had been created was removed again.");
+            }
+
+            created.Add(new ChangesetEntity { Id = madeId, Kind = EntityKinds.Webhook, Name = webhook.Name });
+            saved.Add(new SavedEntity(madeId, webhook.Kind, webhook.Name, webhook.State));
+            webhook.Id = madeId;
+        }
+
         foreach (var entity in selected.Where(e => e.State == EntityStates.Deleted).OrderByDescending(e => Rank(e.Kind)))
         {
             var removed = entity.Kind switch
             {
+                EntityKinds.Schedule or EntityKinds.Webhook => await DeleteTriggerAsync(entity.Id, cancellationToken).ConfigureAwait(false),
                 EntityKinds.Workflow => (await workflows.DeleteAsync(entity.Id, cancellationToken).ConfigureAwait(false)).IsSuccess,
                 EntityKinds.Agent => (await agents.DeleteAsync(entity.Id, cancellationToken).ConfigureAwait(false)).IsSuccess,
                 _ => (await teams.DeleteAsync(entity.Id, cancellationToken).ConfigureAwait(false)).IsSuccess,
@@ -131,12 +227,74 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
                 saved.Add(new SavedEntity(entity.Id, entity.Kind, entity.Name, EntityStates.Deleted));
         }
 
+        // What was written stays in the work, as the workspace now holds it: the conversation goes on from there, and the next
+        // save writes only what changes after this one. What was removed leaves it, and so do the tables, which the work does not
+        // change once they exist. The schedules and webhooks stay, under the id they were given, as they were saved: a change of
+        // one is a change, and the next save never makes it again.
         foreach (var entity in selected)
-            changeset.Entities.Remove(entity);
-        if (changeset.Entities.Count == 0)
-            changeset.Status = "saved";
+        {
+            if (string.Equals(changeset.RootEntityId, entity.Id, StringComparison.OrdinalIgnoreCase) && entity.State != EntityStates.Deleted)
+                changeset.RootKind = entity.Kind;
+            if (entity.Kind is EntityKinds.Schedule or EntityKinds.Webhook && entity.State != EntityStates.Deleted)
+            {
+                entity.State = EntityStates.Modified;
+                entity.Draft["id"] = entity.Id;
+                entity.BaseFingerprint = Fingerprint.Of(entity.Draft);
+                continue;
+            }
 
+            if (entity.State == EntityStates.Deleted || EntityKinds.IsAsset(entity.Kind) || await lookup.GetAsync(entity.Id, cancellationToken).ConfigureAwait(false) is not { } live)
+            {
+                changeset.Entities.Remove(entity);
+                continue;
+            }
+
+            entity.State = EntityStates.Modified;
+            entity.Name = live.Name;
+            entity.Draft = (JsonObject)live.Json.DeepClone();
+            entity.BaseFingerprint = Fingerprint.Of(live.Json);
+        }
+
+        changeset.Status = "open";
+        changeset.SavedAt = DateTimeOffset.UtcNow;
         return new SaveOutcome(true, saved, issues, conflicts);
+    }
+
+    /// <summary>
+    /// The folder of the saved solution this work changes (its main entity, or else the first saved one of the work), as a path;
+    /// null when none of it is saved yet.
+    /// </summary>
+    private async Task<List<string>?> WhereTheSolutionIsAsync(Changeset changeset, CancellationToken ct)
+    {
+        var saved = changeset.Entities.Where(e => e.State == EntityStates.Modified && e.Kind is EntityKinds.Team or EntityKinds.Workflow or EntityKinds.Agent).ToList();
+        var main = saved.FirstOrDefault(e => string.Equals(e.Id, changeset.RootEntityId, StringComparison.OrdinalIgnoreCase)) ?? saved.OrderByDescending(e => Rank(e.Kind)).FirstOrDefault();
+        if (main is null)
+            return null;
+
+        return main.Kind switch
+        {
+            EntityKinds.Workflow => await WorkspaceFolderPaths.PathOfAsync(workflows, await workflows.FolderOfAsync(main.Id, ct).ConfigureAwait(false), ct).ConfigureAwait(false),
+            EntityKinds.Agent => await WorkspaceFolderPaths.PathOfAsync(agents, await agents.FolderOfAsync(main.Id, ct).ConfigureAwait(false), ct).ConfigureAwait(false),
+            // Agents and teams share one folder tree: it is read, and made, through the agents' library.
+            _ => await WorkspaceFolderPaths.PathOfAsync(agents, await teams.FolderOfAsync(main.Id, ct).ConfigureAwait(false), ct).ConfigureAwait(false),
+        };
+    }
+
+    private static ScheduleOutline OutlineOf(ChangesetEntity schedule) =>
+        new(
+            schedule.Name,
+            schedule.Draft["targetKind"]?.GetValue<string>() ?? "",
+            schedule.Draft["targetId"]?.GetValue<string>() ?? "",
+            schedule.Draft["input"]?.GetValue<string>() ?? "",
+            JsonDocument.Parse((schedule.Draft["rhythm"] ?? new JsonObject()).ToJsonString()).RootElement.Clone(),
+            schedule.Draft["active"] is not JsonValue a || !a.TryGetValue<bool>(out var active) || active);
+
+    private async Task<bool> DeleteTriggerAsync(string id, CancellationToken ct)
+    {
+        if (schedules is null)
+            return false;
+        await schedules.DeleteAsync(id, ct).ConfigureAwait(false);
+        return true;
     }
 
     private static int Rank(string kind) =>
@@ -161,8 +319,9 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
             }
         }
 
-        // The main entity of a solution carries the solution tag: that is how the workspace recognises a solution.
-        if (string.Equals(changeset.RootEntityId, entity.Id, StringComparison.OrdinalIgnoreCase))
+        // The main entity of a solution made here carries the solution tag: that is how the workspace recognises a solution. One that
+        // was already saved keeps the tags the person gave it: taking the tag off is theirs, and a save does not put it back.
+        if (entity.State == EntityStates.Created && string.Equals(changeset.RootEntityId, entity.Id, StringComparison.OrdinalIgnoreCase))
         {
             var tags = json["tags"] as JsonArray ?? [];
             if (!tags.Any(t => string.Equals(t?.GetValue<string>(), SolutionTag, StringComparison.OrdinalIgnoreCase)))
@@ -202,6 +361,14 @@ public sealed class ChangesetApplier(IEntityRepository<WorkflowEntity> workflows
             {
                 switch (entity.Kind)
                 {
+                    case EntityKinds.DataTable:
+                        if (tables is not null)
+                            await tables.DeleteAsync(entity.Id, ct).ConfigureAwait(false);
+                        break;
+                    case EntityKinds.Schedule or EntityKinds.Webhook:
+                        if (schedules is not null)
+                            await schedules.DeleteAsync(entity.Id, ct).ConfigureAwait(false);
+                        break;
                     case EntityKinds.Workflow:
                         await workflows.DeleteAsync(entity.Id, ct).ConfigureAwait(false);
                         break;

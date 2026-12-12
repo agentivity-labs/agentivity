@@ -14,26 +14,8 @@ public interface IEdition
     /// <summary>Whether the edition offers <paramref name="feature"/> (one of <see cref="EditionFeatures"/>).</summary>
     bool Has(string feature);
 
-    /// <summary>
-    /// Whether the edition lets one start more of <paramref name="feature"/> (a new space, a new group). Usually what it has; after
-    /// a change to a smaller plan, what was already in use keeps working (<see cref="Has"/>) but nothing new of it is made.
-    /// </summary>
-    bool Offers(string feature) => Has(feature);
-
-    /// <summary>
-    /// The limits gone beyond after a change to a smaller plan (people, keys, spaces): how many there are, how many it allows, and
-    /// from when the ones made last are held out. Empty for any edition but a hosted one.
-    /// </summary>
-    IReadOnlyDictionary<string, EditionOver> Beyond => new Dictionary<string, EditionOver>();
-
     /// <summary>How many of <paramref name="limit"/> (one of <see cref="EditionLimits"/>) the edition allows; null when there is no limit.</summary>
     long? Limit(string limit);
-
-    /// <summary>
-    /// False for a hosted instance whose customer has no plan in force (a trial ended unpaid, a subscription cancelled): everything
-    /// in it is still seen, nothing new runs until a plan is chosen. Any other edition has its plan.
-    /// </summary>
-    bool HasPlan => true;
 }
 
 /// <summary>The features an edition turns on or off, and what each is when the edition says nothing (the Community edition).</summary>
@@ -66,8 +48,23 @@ public static class EditionFeatures
     /// <summary>The monitoring of the client, wired by the client: traces, metrics and logs sent to their OpenTelemetry collector.</summary>
     public const string Observability = "observability";
 
-    /// <summary>Agents, teams and workflows started on their own at the times chosen (the hosted plans).</summary>
+    /// <summary>The Observation tab of the editors: a team or a workflow read through its groups, errors, tokens and latency.</summary>
+    public const string Observation = "observation";
+
+    /// <summary>
+    /// The monitoring of the workspace: its measures gathered by a process of their own, kept by the hour, and read through queries
+    /// (dashboards, budgets and alerts are built on it). Apart from <see cref="Observation"/>, which reads the calls as they are.
+    /// </summary>
+    public const string Monitoring = "monitoring";
+
+    /// <summary>Agents, teams and workflows started on their own at the times chosen.</summary>
     public const string Schedules = "schedules";
+
+    /// <summary>Agentivity Desk: people who use the agents, teams and workflows without building them, on seats of their own.</summary>
+    public const string Desk = "desk";
+
+    /// <summary>The workspace keeps its files in its own storage compatible with S3 (its address, bucket and keys), chosen in the Studio.</summary>
+    public const string FileStorage = "fileStorage";
 
     /// <summary>Each feature, and whether the Community edition has it: what an edition that says nothing has.</summary>
     public static readonly IReadOnlyDictionary<string, bool> Community = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase)
@@ -80,7 +77,11 @@ public static class EditionFeatures
         [Sso] = false,
         [Audit] = false,
         [Observability] = false,
+        [Observation] = false,
+        [Monitoring] = false,
         [Schedules] = false,
+        [Desk] = false,
+        [FileStorage] = false,
     };
 
     public static IReadOnlyCollection<string> All => [.. Community.Keys];
@@ -109,6 +110,12 @@ public static class EditionLimits
     /// <summary>The shortest time, in minutes, between two executions of one schedule.</summary>
     public const string MinScheduleMinutes = "minScheduleMinutes";
 
+    /// <summary>How many days the history is kept (executions, calls to the models): the retention of the contract, as its backups.</summary>
+    public const string HistoryDays = "historyDays";
+
+    /// <summary>How many people are active on a seat of Agentivity Desk, counting the invitations to one: apart from <see cref="MaxUsers"/>.</summary>
+    public const string MaxDeskUsers = "maxDeskUsers";
+
     /// <summary>Each limit, and what the Community edition allows (null: no limit).</summary>
     public static readonly IReadOnlyDictionary<string, long?> Community = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase)
     {
@@ -121,6 +128,8 @@ public static class EditionLimits
         [MaxDiskGb] = null,
         [MaxSchedules] = null,
         [MinScheduleMinutes] = null,
+        [HistoryDays] = null,
+        [MaxDeskUsers] = null,
     };
 
     public static IReadOnlyCollection<string> All => [.. Community.Keys];
@@ -160,18 +169,29 @@ public sealed class ConfiguredEdition : IEdition
     public long? Limit(string limit) => _limits.TryGetValue(limit, out var most) ? most : null;
 }
 
-/// <summary>The words of a refusal for what the edition does not offer, or not that much of.</summary>
+/// <summary>
+/// The words of a refusal for what the edition does not offer, or not that much of. Each is a step of the journey (where a plan
+/// stops someone), said by what was refused, never by who or with what.
+/// </summary>
 public static class EditionRefusals
 {
-    public static object Feature(IEdition edition, string what) =>
-        new { error = "edition_feature", message = $"The {edition.Name} edition does not include {what}." };
+    public static object Feature(IEdition edition, string what)
+    {
+        Reached("feature", what);
+        return new { error = "edition_feature", message = $"The {edition.Name} edition does not include {what}." };
+    }
 
-    public static object NoPlan() =>
-        new { error = "no_plan", message = "This workspace has no plan in force: choose one in Administration > Subscription. Everything in it is still here." };
+    public static object Limit(IEdition edition, string what, long most)
+    {
+        Reached("limit", what);
+        return new { error = "edition_limit", message = $"The {edition.Name} edition allows {most} {what}: this would be one more." };
+    }
 
-    public static object Limit(IEdition edition, string what, long most) =>
-        new { error = "edition_limit", message = $"The {edition.Name} edition allows {most} {what}: this would be one more." };
+    /// <summary>Notes in the journey that a plan stopped someone: <paramref name="which"/> (feature, limit, no_plan) and of what, as a short word.</summary>
+    public static void Reached(string which, string? what) =>
+        Agentivity.Infrastructure.Experience.Journey.Note(Agentivity.Infrastructure.Experience.JourneyNames.LimitReached, new Dictionary<string, object?>
+        {
+            ["which"] = which,
+            ["what"] = what is null ? null : string.Join('_', what.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries)) is { Length: > 0 and <= 60 } word && Agentivity.Infrastructure.Experience.JourneyNames.SimpleValue().IsMatch(word) ? word : null,
+        });
 }
-
-/// <summary>A limit gone beyond: <paramref name="Count"/> where the plan allows <paramref name="Most"/>, the ones made last held out from <paramref name="HeldOutFrom"/>.</summary>
-public sealed record EditionOver(int Count, long Most, DateTimeOffset HeldOutFrom);

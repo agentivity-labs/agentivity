@@ -55,5 +55,11 @@ public sealed record RunRecord(
     /// <summary><see cref="RunContext.Errors"/> — same rationale as <see cref="StepsSnapshot"/>.</summary>
     IReadOnlyList<string>? Errors = null,
     /// <summary><see cref="RunContext.ToolState"/> — what the run's tools keep for the run, so a resume finds it again.</summary>
-    JsonElement? ToolState = null
+    JsonElement? ToolState = null,
+    /// <summary><see cref="RunContext.Conversation"/> — where the agent turn the run stopped in stands, so a resume goes on from it.</summary>
+    JsonElement? Conversation = null,
+    /// <summary><see cref="RunContext.UsagePath"/> — where the run stands in its execution, so its calls still count there on a resume.</summary>
+    string? UsagePath = null,
+    /// <summary><see cref="RunContext.JobFinished"/>.</summary>
+    bool JobFinished = false
 );

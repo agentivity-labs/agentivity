@@ -10,7 +10,7 @@ namespace Agentivity.Module.Assistant.Operations;
 /// fill that shape (which nodes, which inputs, which ports, which orchestrators) is read from the capability registry at the
 /// moment of the call, so a node added by a module is usable without a change here.
 /// </summary>
-public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntityLookup lookup)
+public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntityLookup lookup, Agentivity.Infrastructure.Hosting.IScheduleBook? schedules = null)
 {
     private const int MaxRevisions = 20;
     private const int GridStepX = 280;
@@ -21,9 +21,10 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
     public static readonly IReadOnlyList<string> Operations =
     [
         "create_entity", "rename_entity", "set_role", "set_tags", "set_outputs", "delete_entity",
-        "add_node", "add_resource", "complete_resources", "set_input", "remove_input", "connect", "disconnect", "move_node", "remove_node", "set_entry",
+        "add_node", "add_resource", "set_label", "complete_resources", "set_input", "remove_input", "connect", "disconnect", "move_node", "remove_node", "set_entry", "tidy_layout",
+        "set_app", "remove_app",
         "set_orchestrator", "add_member", "set_member_group", "remove_member", "set_manager", "set_goal", "connect_members", "disconnect_members",
-        "open_entity", "set_root", "set_folder",
+        "open_entity", "set_root", "set_folder", "set_columns", "set_schedule",
     ];
 
     [GeneratedRegex(@"\{\{\s*([A-Za-z_][\w-]*)\.([A-Za-z_][\w.\-\[\]]*)\s*\}\}")]
@@ -31,6 +32,25 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
 
     [GeneratedRegex("[^A-Za-z0-9_-]")]
     private static partial Regex NotIdentifier();
+
+    /// <summary>
+    /// An id as the platform keeps it, from the one written: accents dropped ("rédacteur" is "redacteur"), anything else that is not
+    /// a letter, a digit, '-' or '_' made a '_'. A model writing in the person's language names its members and steps so; it is
+    /// understood, not refused. Empty when nothing is left.
+    /// </summary>
+    internal static string Identifier(string given)
+    {
+        var plain = new System.Text.StringBuilder();
+        foreach (var c in given.Trim().Normalize(System.Text.NormalizationForm.FormD))
+        {
+            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark)
+                plain.Append(c);
+        }
+        var id = NotIdentifier().Replace(plain.ToString().Normalize(System.Text.NormalizationForm.FormC), "_");
+        while (id.Contains("__", StringComparison.Ordinal))
+            id = id.Replace("__", "_", StringComparison.Ordinal);
+        return id.Trim('_');
+    }
 
     private sealed class Work(List<ChangesetEntity> entities, string? rootEntityId, string? folderId, AgentModelChoice? agentModel = null)
     {
@@ -136,6 +156,7 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             "delete_entity" => await DeleteEntityAsync(index, op, work, ct).ConfigureAwait(false),
             "add_node" => await AddNodeAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
             "add_resource" => await AddResourceAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
+            "set_label" => await SetLabelAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
             "complete_resources" => await CompleteResourcesAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
             "set_input" => await SetInputAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
             "remove_input" => await RemoveInputAsync(index, op, work, ct).ConfigureAwait(false),
@@ -144,6 +165,9 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             "move_node" => await MoveNodeAsync(index, op, work, ct).ConfigureAwait(false),
             "remove_node" => await RemoveNodeAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
             "set_entry" => await SetEntryAsync(index, op, work, ct).ConfigureAwait(false),
+            "tidy_layout" => await TidyLayoutAsync(index, op, work, ct).ConfigureAwait(false),
+            "set_app" => await SetAppAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
+            "remove_app" => await RemoveAppAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
             "set_orchestrator" => await SetOrchestratorAsync(index, op, work, snapshot, ct).ConfigureAwait(false),
             "add_member" => await AddMemberAsync(index, op, work, ct).ConfigureAwait(false),
             "set_member_group" => await SetMemberGroupAsync(index, op, work, ct).ConfigureAwait(false),
@@ -155,6 +179,8 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             "open_entity" => await OpenEntityAsync(index, op, work, ct).ConfigureAwait(false),
             "set_root" => await SetRootAsync(index, op, work, ct).ConfigureAwait(false),
             "set_folder" => SetFolder(index, op, work),
+            "set_columns" => await SetColumnsAsync(index, op, work, ct).ConfigureAwait(false),
+            "set_schedule" => await SetScheduleAsync(index, op, work, ct).ConfigureAwait(false),
             "" => throw new Refusal(new OperationError("missing_op", "An operation needs a name in 'op'.", "Use one of the supported operations.", Operations)),
             _ => throw new Refusal(UnknownOp(op.Op ?? "")),
         };
@@ -196,15 +222,26 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
 
     private static Refusal Refuse(string code, string message, string? hint = null, IReadOnlyList<string>? options = null) => new(new OperationError(code, message, hint, options));
 
-    private static string Require(BuilderOperation op, string arg) => op.Text(arg) ?? throw Refuse("missing_argument", $"'{op.Op}' needs '{arg}'.", $"Add \"{arg}\" to the operation.");
+    private static string Require(BuilderOperation op, string arg) =>
+        op.Text(arg) ?? (op.Args[arg] is JsonArray or JsonObject
+            ? throw Refuse("invalid_argument", $"'{arg}' of '{op.Op}' must be a single value, not a list or an object.", $"Give \"{arg}\" one value.")
+            : throw Refuse("missing_argument", $"'{op.Op}' needs '{arg}'.", $"Add \"{arg}\" to the operation."));
 
     // ── Entities ──────────────────────────────────────────────────────────────────────────────
 
     private async Task<OperationOutcome> CreateEntityAsync(int index, BuilderOperation op, Work work, CancellationToken ct)
     {
-        var kind = Require(op, "kind").ToLowerInvariant();
+        var kind = Require(op, "kind").ToLowerInvariant().Replace("_", "").Replace(" ", "");
+        if (kind is "table" or "datatables")
+            kind = EntityKinds.DataTable;
+        if (kind == EntityKinds.DataTable)
+            return CreateDataTable(index, op, work);
+        if (kind == EntityKinds.Schedule)
+            return await CreateScheduleAsync(index, op, work, ct).ConfigureAwait(false);
+        if (kind is EntityKinds.Webhook or "trigger")
+            return await CreateWebhookAsync(index, op, work, ct).ConfigureAwait(false);
         if (!EntityKinds.IsKnown(kind))
-            throw Refuse("unknown_kind", $"'{kind}' is not something that can be created.", "Create a workflow, an agent or a team.", [EntityKinds.Workflow, EntityKinds.Agent, EntityKinds.Team]);
+            throw Refuse("unknown_kind", $"'{kind}' is not something that can be created.", "Create one of: " + string.Join(", ", Kinds) + ".", Kinds);
 
         var name = Require(op, "name");
         var warnings = new List<string>();
@@ -322,8 +359,6 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
                 if (!string.Equals(from, "global", StringComparison.OrdinalIgnoreCase) && FindNode(graph, from) is null)
                     throw Refuse("unknown_node", $"The output '{name}' takes its value from '{from}', which is not a step of '{entity.Name}'.", steps.Count == 0 ? "The workflow has no step yet: add them first." : $"Its steps are: {string.Join(", ", steps)}.", steps);
             }
-            warnings.AddRange(CheckReferences(graph, new JsonObject { ["id"] = "the outputs" }, name, value));
-
             var output = new JsonObject { ["name"] = name, ["value"] = value };
             if (!string.IsNullOrWhiteSpace(description))
                 output["description"] = description;
@@ -354,8 +389,9 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
 
     /// <summary>
     /// Brings a saved entity into the work, with everything it holds: the members of a team, and theirs, and what the
-    /// steps of a graph call. It becomes the main entity. Nothing is changed by opening: what is not touched afterwards is
-    /// not written back when the work is saved.
+    /// steps of a graph call. It becomes the main entity, unless the main one already holds it (an agent of the team being
+    /// built, opened to give it a tool): the solution stays the team. Nothing is changed by opening: what is not touched
+    /// afterwards is not written back when the work is saved.
     /// </summary>
     private async Task<OperationOutcome> OpenEntityAsync(int index, BuilderOperation op, Work work, CancellationToken ct)
     {
@@ -384,9 +420,34 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             }
         }
 
-        work.RootEntityId = entity.Id;
+        var root = work.RootEntityId is { } rootId ? work.ById(rootId) : null;
+        var heldByRoot = root is not null && root.Id != entity.Id && Holds(work, root, entity.Id);
+        if (!heldByRoot)
+            work.RootEntityId = entity.Id;
         var others = seen.Count - 1;
-        return Ok(index, op, others == 0 ? $"Opened the {entity.Kind} '{entity.Name}'." : $"Opened the {entity.Kind} '{entity.Name}' with the {others} thing{(others == 1 ? "" : "s")} it holds.", new JsonObject { ["id"] = entity.Id, ["held"] = others });
+        var opened = others == 0 ? $"Opened the {entity.Kind} '{entity.Name}'" : $"Opened the {entity.Kind} '{entity.Name}' with the {others} thing{(others == 1 ? "" : "s")} it holds";
+        return Ok(index, op, heldByRoot ? $"{opened}; '{root!.Name}', which holds it, stays the main {root.Kind}." : $"{opened}.", new JsonObject { ["id"] = entity.Id, ["held"] = others });
+    }
+
+    // Whether `holder` holds the entity `id`, at any depth: a member of a team, a member of that member, an agent a step calls.
+    private static bool Holds(Work work, ChangesetEntity holder, string id)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var queue = new Queue<ChangesetEntity>([holder]);
+        while (queue.Count > 0 && seen.Count < 200)
+        {
+            var current = queue.Dequeue();
+            if (!seen.Add(current.Id))
+                continue;
+            foreach (var reference in References(current))
+            {
+                if (string.Equals(reference, id, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (work.ById(reference) is { } known)
+                    queue.Enqueue(known);
+            }
+        }
+        return false;
     }
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{15,63}$")]
@@ -420,6 +481,8 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
     private async Task<OperationOutcome> SetRootAsync(int index, BuilderOperation op, Work work, CancellationToken ct)
     {
         var entity = await ResolveAsync(op, work, ct).ConfigureAwait(false);
+        if (EntityKinds.IsAsset(entity.Kind))
+            throw Refuse("wrong_kind", $"A {entity.Kind} is not what a person runs: it cannot be the main entity of the solution.", "Make the team, the workflow or the agent the main one.");
         work.RootEntityId = entity.Id;
         return Ok(index, op, $"'{entity.Name}' is now the main {entity.Kind} of the solution.");
     }
@@ -461,6 +524,16 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
 
     private static JsonArray Nodes(JsonObject graph) => (JsonArray)graph["nodes"]!;
 
+    /// <summary>
+    /// Where a step given no position goes: one place to the right of the rightmost step, so that it never lands on one. Counting
+    /// the steps would put it on another as soon as one was removed, or in a workflow a person laid out.
+    /// </summary>
+    private static double NextFreeX(JsonObject graph)
+    {
+        var xs = Nodes(graph).OfType<JsonObject>().Select(n => n["position"]?["x"] is JsonValue v && double.TryParse(v.ToJsonString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var x) ? x : (double?)null).OfType<double>().ToList();
+        return xs.Count == 0 ? GridStartX : xs.Max() + GridStepX;
+    }
+
     private static JsonArray Connections(JsonObject graph) => (JsonArray)graph["connections"]!;
 
     /// <summary>
@@ -470,7 +543,8 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
     private static JsonObject? FindNode(JsonObject graph, string id)
     {
         var nodes = Nodes(graph).OfType<JsonObject>().ToList();
-        var byId = nodes.FirstOrDefault(n => string.Equals(n["id"]?.GetValue<string>(), id, StringComparison.OrdinalIgnoreCase));
+        var byId = nodes.FirstOrDefault(n => string.Equals(n["id"]?.GetValue<string>(), id, StringComparison.OrdinalIgnoreCase))
+            ?? nodes.FirstOrDefault(n => string.Equals(n["id"]?.GetValue<string>(), Identifier(id), StringComparison.OrdinalIgnoreCase));
         if (byId is not null)
             return byId;
 
@@ -504,6 +578,10 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
         if (item is not null)
             return item.Details;
 
+        // A type that names an application gets what the application offers, exactly, rather than the closest words.
+        if (SpecBuilder.AppHint(type, snapshot) is { } app)
+            throw Refuse("unknown_node_type", $"There is no node type '{type}' in this platform. {app}", "For an agent, rebuild it with build_from_spec and \"apps\"; for a workflow, use the step named.");
+
         var hits = suggest ? snapshot.Search(type.Replace('.', ' '), CapabilityKinds.Node, 5) : [];
         var options = hits.Select(h => h.Capability.Id).ToList();
 
@@ -533,6 +611,11 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
         var target = Require(op, "to");
         var consumer = NodeOrRefuse(graph, target, entity);
 
+        // One resource serves several steps (a channel, a model): the same id given for another step connects the one already
+        // there. Refusing it stopped the batch on the second step of a channel shared by five.
+        if (op.Text("id") is { } written && FindNode(graph, Identifier(written)) is { } existing)
+            return await ShareResourceAsync(index, op, existing, consumer, entity, graph, work, snapshot, ct).ConfigureAwait(false);
+
         var added = await AddNodeCoreAsync(index, op, work, snapshot, asResource: true, ct).ConfigureAwait(false);
         var newId = added.Produced!["nodeId"]!.GetValue<string>();
         var newNode = FindNode(graph, newId)!;
@@ -552,6 +635,31 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             Nodes(graph).Remove(newNode);
             throw;
         }
+    }
+
+    private async Task<OperationOutcome> ShareResourceAsync(int index, BuilderOperation op, JsonObject existing, JsonObject consumer, ChangesetEntity entity, JsonObject graph, Work work, CapabilitySnapshot snapshot, CancellationToken ct)
+    {
+        var id = existing["id"]!.GetValue<string>();
+        var consumerId = consumer["id"]!.GetValue<string>();
+        var type = existing["nodeType"]!.GetValue<string>();
+        var asked = Require(op, "type");
+        if (!string.Equals(type, asked, StringComparison.OrdinalIgnoreCase) && !string.Equals(type, TypeResolver.Resolve(snapshot, asked, true), StringComparison.OrdinalIgnoreCase))
+            throw Refuse("duplicate_id", $"A node '{id}' of type '{type}' already exists in '{entity.Name}'.", "Choose another id, or leave it out to get one.");
+
+        var port = op.Text("port");
+        var already = Connections(graph).OfType<JsonObject>().Any(c =>
+            string.Equals(c["from"]?.GetValue<string>(), id, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(c["to"]?.GetValue<string>(), consumerId, StringComparison.OrdinalIgnoreCase)
+            && (port is null || string.Equals(c["toPort"]?.GetValue<string>(), port, StringComparison.OrdinalIgnoreCase)));
+        var produced = new JsonObject { ["nodeId"] = id, ["entity"] = entity.Id };
+        if (already)
+            return Ok(index, op, $"'{id}' is already connected to '{consumerId}'.", produced);
+
+        var link = new JsonObject { ["entity"] = entity.Id, ["from"] = id, ["to"] = consumerId };
+        if (port is not null)
+            link["toPort"] = port;
+        var connected = await ConnectAsync(index, new BuilderOperation("connect", link), work, snapshot, ct).ConfigureAwait(false);
+        return Ok(index, op, $"Connected the existing '{id}' to '{consumerId}'.", produced, connected.Warnings);
     }
 
     /// <summary>
@@ -630,6 +738,27 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
                 .OrderBy(id => id, StringComparer.Ordinal),
         ];
 
+    // A name that says nothing of the step: none, or the name of its type.
+    private static bool Unnamed(string? label, string? typeName, string type) =>
+        string.IsNullOrWhiteSpace(label)
+        || string.Equals(label.Trim(), typeName?.Trim(), StringComparison.OrdinalIgnoreCase)
+        || string.Equals(label.Trim(), type, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A step named by what it does in its workflow, shown on the canvas in place of its type. Refused: label_says_nothing.</summary>
+    private async Task<OperationOutcome> SetLabelAsync(int index, BuilderOperation op, Work work, CapabilitySnapshot snapshot, CancellationToken ct)
+    {
+        var entity = await ResolveAsync(op, work, ct).ConfigureAwait(false);
+        var graph = GraphOf(entity, op.Op);
+        var node = NodeOrRefuse(graph, Require(op, "node"), entity);
+        var label = Require(op, "label").Trim();
+        var type = node["nodeType"]?.GetValue<string>() ?? "";
+        if (Unnamed(label, snapshot.Get(CapabilityKinds.Node, type)?.Name, type))
+            throw Refuse("label_says_nothing", $"'{label}' is the name of the type of the step, not what it does in '{entity.Name}'.", "Say what it does here, in a few words: 'Read the open orders', 'Claude for the replies'.");
+        var metadata = node["metadata"] as JsonObject ?? (JsonObject)(node["metadata"] = new JsonObject());
+        metadata["displayName"] = label;
+        return Ok(index, op, $"'{node["id"]!.GetValue<string>()}' is now called '{label}'.");
+    }
+
     private async Task<OperationOutcome> AddNodeCoreAsync(int index, BuilderOperation op, Work work, CapabilitySnapshot snapshot, bool asResource, CancellationToken ct)
     {
         var entity = await ResolveAsync(op, work, ct).ConfigureAwait(false);
@@ -660,10 +789,11 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             throw Refuse("use_add_node", $"'{type}' is a step of the flow, not a resource.", "Use add_node for a step. add_resource is for what a step uses: a model, a Knowledge Base, a session, a channel, a tool.");
 
         string id;
-        if (op.Text("id") is { } requested)
+        if (op.Text("id") is { } written)
         {
-            if (NotIdentifier().IsMatch(requested))
-                throw Refuse("invalid_id", $"'{requested}' is not a valid node id.", "Use letters, digits, '-' and '_'.");
+            var requested = Identifier(written);
+            if (requested.Length == 0)
+                throw Refuse("invalid_id", $"'{written}' is not a valid node id.", "Use letters, digits, '-' and '_'.");
             if (FindNode(graph, requested) is not null)
                 throw Refuse("duplicate_id", $"A node '{requested}' already exists in '{entity.Name}'.", "Choose another id, or leave it out to get one.");
             id = requested;
@@ -679,7 +809,6 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             id = $"{stem}_{n}";
         }
 
-        var count = Nodes(graph).Count;
         var position = op.Args["position"] as JsonObject;
         var node = new JsonObject
         {
@@ -687,17 +816,20 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             ["nodeType"] = type,
             ["position"] = new JsonObject
             {
-                ["x"] = position?["x"]?.DeepClone() ?? GridStartX + count * GridStepX,
+                ["x"] = position?["x"]?.DeepClone() ?? NextFreeX(graph),
                 ["y"] = position?["y"]?.DeepClone() ?? GridStartY,
             },
             ["inputs"] = new JsonObject(),
             ["inputsMetadata"] = new JsonObject(),
             ["metadata"] = new JsonObject(),
         };
+        var warnings = new List<string>();
         if (op.Text("label") is { } label)
             ((JsonObject)node["metadata"]!)["displayName"] = label;
-
-        var warnings = new List<string>();
+        // A step is read by its name in the canvas: one that says only its type ('AI Agent Data Table Tool') says nothing of the
+        // workflow. Said to the author, who names it.
+        if (Unnamed(op.Text("label"), snapshot.Get(CapabilityKinds.Node, type)?.Name, type))
+            warnings.Add($"'{id}' has no name of its own: name it by what it does here, in a few words ('Read the open orders', 'Claude for the replies'), with set_label entity=\"{entity.Name}\" node={id} label=\"…\".");
         if (resolvedNote is not null)
             warnings.Add(resolvedNote);
         if (op.Args["inputs"] is JsonObject inputs)
@@ -728,7 +860,22 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             note = " It is the entry point of the graph.";
         }
 
-        return Ok(index, op, $"Added {type} as '{id}' to '{entity.Name}'.{note}", new JsonObject { ["nodeId"] = id }, warnings);
+        // The entity rides with the node id so a caller placing what was added knows which graph it went to: two workflows of the
+        // same work can both hold a 'node_1'.
+        return Ok(index, op, $"Added {type} as '{id}' to '{entity.Name}'.{note}", new JsonObject { ["nodeId"] = id, ["entity"] = entity.Id }, warnings);
+    }
+
+    /// <summary>
+    /// Lays the whole graph out again, as the editor's Tidy layout button does. Every node moves, so this is the person's call: it
+    /// is offered as an operation of its own rather than run behind their back on a workflow they arranged themselves.
+    /// </summary>
+    private async Task<OperationOutcome> TidyLayoutAsync(int index, BuilderOperation op, Work work, CancellationToken ct)
+    {
+        var entity = await ResolveAsync(op, work, ct).ConfigureAwait(false);
+        var graph = GraphOf(entity, op.Op);
+        return DraftLayout.Arrange(graph)
+            ? Ok(index, op, $"Laid out the steps of '{entity.Name}': the flow left to right, the resources under the steps that use them.")
+            : throw Refuse("empty_graph", $"'{entity.Name}' has no step to lay out.");
     }
 
     private async Task<OperationOutcome> SetInputAsync(int index, BuilderOperation op, Work work, CapabilitySnapshot snapshot, CancellationToken ct)
@@ -777,10 +924,6 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
             var coerced = Coerce(descriptor, exact, value, node["nodeType"]!.GetValue<string>());
             value = coerced;
         }
-
-        var isTemplate = value is JsonValue tv && tv.TryGetValue<string>(out var text) && text.Contains("{{", StringComparison.Ordinal);
-        if (isTemplate)
-            warnings.AddRange(CheckReferences(graph, node, exact, value!.GetValue<string>()));
 
         (node["inputs"] as JsonObject ?? (JsonObject)(node["inputs"] = new JsonObject()))[exact] = value?.DeepClone();
         return warnings;
@@ -848,25 +991,6 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
     }
 
     private static Refusal Invalid(string name, string nodeType, string expected) => Refuse("invalid_value", $"'{name}' on '{nodeType}' expects {expected}.", $"Give {expected}, or a reference such as {{{{ node.output }}}}.");
-
-    private IEnumerable<string> CheckReferences(JsonObject graph, JsonObject node, string input, string text)
-    {
-        foreach (Match match in NodeReference().Matches(text))
-        {
-            var from = match.Groups[1].Value;
-            var field = match.Groups[2].Value.Split('.')[0].Split('[')[0];
-            var target = FindNode(graph, from);
-            if (target is null)
-                continue; // may be a workflow variable or a state key: not judged
-
-            var details = registry.Current.Get(CapabilityKinds.Node, target["nodeType"]!.GetValue<string>())?.Details;
-            if (details is null || details["dynamicOutputs"] is not null)
-                continue;
-            var outputs = (details["outputs"] as JsonArray)?.OfType<JsonObject>().Select(o => o["name"]!.GetValue<string>()).ToList() ?? [];
-            if (outputs.Count > 0 && !outputs.Contains(field, StringComparer.OrdinalIgnoreCase))
-                yield return $"'{input}' on '{node["id"]!.GetValue<string>()}' refers to {from}.{field}, but '{from}' only gives: {string.Join(", ", outputs)}.";
-        }
-    }
 
     private async Task<OperationOutcome> ConnectAsync(int index, BuilderOperation op, Work work, CapabilitySnapshot snapshot, CancellationToken ct)
     {
@@ -1058,6 +1182,84 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
         return Ok(index, op, $"Removed '{id}' and its {dropped.Count} connection(s).{note}");
     }
 
+    /// <summary>The node of <paramref name="graph"/> that gives <paramref name="appId"/> to a step, or null.</summary>
+    private static JsonObject? FindAppNode(JsonObject graph, string appId, CapabilitySnapshot snapshot) =>
+        Nodes(graph)
+            .OfType<JsonObject>()
+            .FirstOrDefault(n =>
+                snapshot.Get(CapabilityKinds.Node, n["nodeType"]?.GetValue<string>() ?? "")?.Details["app"] is JsonObject app
+                && string.Equals(app["id"]?.GetValue<string>(), appId, StringComparison.OrdinalIgnoreCase)
+                && app["role"]?.GetValue<string>() != AppRoles.Step
+            );
+
+    /// <summary>
+    /// What an agent may do with an application, said by what it does: the application by its name, "use" read or change, and
+    /// the part of it that is needed. The node that gives it is found, added where it is missing, and every switch is set as the
+    /// intention says; what the person set by hand on it (a channel, an address) stays.
+    /// </summary>
+    private async Task<OperationOutcome> SetAppAsync(int index, BuilderOperation op, Work work, CapabilitySnapshot snapshot, CancellationToken ct)
+    {
+        var entity = await ResolveAsync(op, work, ct).ConfigureAwait(false);
+        var graph = GraphOf(entity, op.Op);
+        var wanted = new JsonObject { ["app"] = Require(op, "app") };
+        foreach (var key in new[] { "use", "only", "ask_people", "inputs" })
+        {
+            if (op.Args[key] is { } given)
+                wanted[key] = given.DeepClone();
+        }
+
+        var (access, problem) = AgentApps.Compile(wanted, snapshot, op.Op);
+        if (problem is not null)
+            throw Refuse("unknown_app", problem.Message, problem.Hint, problem.Options);
+
+        // Already there: its switches follow the intention, everything else it was given stays.
+        if (FindAppNode(graph, access!.Id, snapshot) is { } existing)
+        {
+            var inputs = existing["inputs"] as JsonObject ?? [];
+            existing["inputs"] = inputs;
+            var changed = new List<string>();
+            foreach (var (key, value) in access.Inputs)
+            {
+                if (inputs[key]?.ToJsonString() == value?.ToJsonString())
+                    continue;
+                inputs[key] = value?.DeepClone();
+                changed.Add(key);
+            }
+
+            var id = existing["id"]!.GetValue<string>();
+            return Ok(index, op, changed.Count == 0 ? $"'{id}' already lets the agent {string.Join(", ", access.Allowed)} in {access.App}." : $"'{id}' now lets the agent {string.Join(", ", access.Allowed)} in {access.App}.");
+        }
+
+        // Not there yet: it goes to the step that uses it, the only one that can take it when the author does not say which.
+        var consumers = Nodes(graph)
+            .OfType<JsonObject>()
+            .Where(n => snapshot.Get(CapabilityKinds.Node, n["nodeType"]?.GetValue<string>() ?? "")?.Details is { } d && d["nodeClass"]?.GetValue<string>() != "resource" && Ports(d, "inputPorts").Any(pt => PortKind(pt) == "resource"))
+            .Select(n => n["id"]!.GetValue<string>())
+            .ToList();
+        var target = op.Text("for") ?? op.Text("to");
+        if (target is null && consumers.Count != 1)
+            throw Refuse("ambiguous_step", consumers.Count == 0 ? $"'{entity.Name}' has no step that can use {access.App}." : $"'{entity.Name}' has several steps that could use {access.App}.", "Say which with \"for\".", consumers);
+
+        var add = new JsonObject { ["entity"] = entity.Id, ["to"] = target ?? consumers[0], ["type"] = access.Type, ["id"] = access.Id, ["label"] = AgentApps.LabelOf(access), ["inputs"] = access.Inputs.DeepClone() };
+        var added = await AddResourceAsync(index, new BuilderOperation("add_resource", add), work, snapshot, ct).ConfigureAwait(false);
+        return Ok(index, op, $"'{entity.Name}' can now {string.Join(", ", access.Allowed)} in {access.App}.", added.Produced, added.Warnings);
+    }
+
+    /// <summary>Takes an application away from an agent: the node that gives it, and what connected it.</summary>
+    private async Task<OperationOutcome> RemoveAppAsync(int index, BuilderOperation op, Work work, CapabilitySnapshot snapshot, CancellationToken ct)
+    {
+        var entity = await ResolveAsync(op, work, ct).ConfigureAwait(false);
+        var graph = GraphOf(entity, op.Op);
+        var named = Require(op, "app");
+        if (CapabilityApps.Find(snapshot, named) is not { } app)
+            throw Refuse("unknown_app", $"There is no application '{named}' on this platform.", options: [.. CapabilityApps.Of(snapshot).Select(a => a.Name)]);
+
+        var node = FindAppNode(graph, app.Id, snapshot)
+            ?? throw Refuse("app_not_used", $"'{entity.Name}' does not use {app.Name}.", options: [.. Nodes(graph).OfType<JsonObject>().Select(n => snapshot.Get(CapabilityKinds.Node, n["nodeType"]?.GetValue<string>() ?? "")?.Details["app"]?["name"]?.GetValue<string>()).OfType<string>().Distinct()]);
+
+        return await RemoveNodeAsync(index, new BuilderOperation("remove_node", new JsonObject { ["entity"] = entity.Id, ["node"] = node["id"]!.DeepClone() }), work, snapshot, ct).ConfigureAwait(false);
+    }
+
     private async Task<OperationOutcome> SetEntryAsync(int index, BuilderOperation op, Work work, CancellationToken ct)
     {
         var entity = await ResolveAsync(op, work, ct).ConfigureAwait(false);
@@ -1081,10 +1283,29 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
 
     private static JsonArray Members(ChangesetEntity team) => (JsonArray)team.Draft["members"]!;
 
-    private static JsonObject? FindMember(ChangesetEntity team, string position) => Members(team).OfType<JsonObject>().FirstOrDefault(m => string.Equals(m["topologyPositionId"]?.GetValue<string>(), position, StringComparison.OrdinalIgnoreCase));
+    // By its id as written, or as the platform keeps it ("rédacteur" finds "redacteur").
+    private static JsonObject? FindMember(ChangesetEntity team, string position) =>
+        Members(team).OfType<JsonObject>().FirstOrDefault(m => string.Equals(m["topologyPositionId"]?.GetValue<string>(), position, StringComparison.OrdinalIgnoreCase))
+        ?? Members(team).OfType<JsonObject>().FirstOrDefault(m => string.Equals(m["topologyPositionId"]?.GetValue<string>(), Identifier(position), StringComparison.OrdinalIgnoreCase));
 
-    private static JsonObject MemberOrRefuse(ChangesetEntity team, string position) =>
-        FindMember(team, position) ?? throw Refuse("unknown_member", $"There is no member '{position}' in '{team.Name}'.", options: [.. Members(team).OfType<JsonObject>().Select(m => m["topologyPositionId"]!.GetValue<string>())]);
+    /// <summary>
+    /// A member of the team by its position: the id add_member gave it, or its index in the team (0 is the first member), as a model
+    /// naturally counts them. Otherwise refused with the members there are.
+    /// </summary>
+    private static JsonObject MemberOrRefuse(ChangesetEntity team, string position)
+    {
+        if (FindMember(team, position) is { } member)
+            return member;
+        var members = Members(team).OfType<JsonObject>().ToList();
+        if (int.TryParse(position, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var index) && index < members.Count)
+            return members[index];
+        var known = members.Select(m => $"{m["topologyPositionId"]!.GetValue<string>()} ({m["displayName"]?.GetValue<string>() ?? m["topologyPositionId"]!.GetValue<string>()})").ToList();
+        throw Refuse(
+            "unknown_member",
+            members.Count == 0 ? $"'{position}' is not a member of '{team.Name}': it has no member yet." : $"'{position}' is not a member of '{team.Name}'. Its members are: {string.Join(", ", known)}.",
+            "Name the member by its id, as add_member gave it, or by its index (0 is the first member).",
+            [.. members.Select(m => m["topologyPositionId"]!.GetValue<string>())]);
+    }
 
     private async Task<OperationOutcome> SetOrchestratorAsync(int index, BuilderOperation op, Work work, CapabilitySnapshot snapshot, CancellationToken ct)
     {
@@ -1092,9 +1313,9 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
         RequireTeam(team, op.Op);
         var id = Require(op, "orchestrator");
         var known = snapshot.List(CapabilityKinds.Orchestrator);
-        var match = known.FirstOrDefault(o => string.Equals(o.Id, id, StringComparison.OrdinalIgnoreCase));
+        var match = known.FirstOrDefault(o => string.Equals(o.Id, id, StringComparison.OrdinalIgnoreCase)) ?? known.FirstOrDefault(o => string.Equals(o.Name, id, StringComparison.OrdinalIgnoreCase)) ?? InWords(id, snapshot);
         if (match is null)
-            throw Refuse("unknown_orchestrator", $"'{id}' is not an orchestration pattern of this platform.", "Choose the pattern that fits how the members should work together.", [.. known.Select(o => o.Id)]);
+            throw Refuse("unknown_orchestrator", $"'{id}' says nothing certain about how the members work together.", "Say it with the id of one pattern: " + string.Join("; ", known.Select(o => $"{o.Id} — {CapabilitySnapshot.Summary(o)}")), [.. known.Select(o => o.Id)]);
         team.Draft["orchestratorId"] = match.Id;
         return Ok(index, op, $"'{team.Name}' now works as '{match.Name}'.");
     }
@@ -1116,10 +1337,11 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
         };
 
         string position;
-        if (op.Text("position") is { } requested)
+        if (op.Text("position") is { } written)
         {
-            if (NotIdentifier().IsMatch(requested))
-                throw Refuse("invalid_id", $"'{requested}' is not a valid position id.", "Use letters, digits, '-' and '_'.");
+            var requested = Identifier(written);
+            if (requested.Length == 0)
+                throw Refuse("invalid_id", $"'{written}' is not a valid position id.", "Use letters, digits, '-' and '_'.");
             if (FindMember(team, requested) is not null)
                 throw Refuse("duplicate_id", $"'{requested}' is already a member of '{team.Name}'.");
             position = requested;
@@ -1263,6 +1485,28 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
         return work.ById(found.Id) ?? throw Refuse("unknown_entity", $"No entity '{reference}'.");
     }
 
+    /// <summary>
+    /// The pattern a way of working written in words stands for ("one after another", "a manager splits the work"), when the
+    /// platform's own search names one clearly: the author says how the members work, not an id. Null when several could fit.
+    /// </summary>
+    private static CapabilityDescriptor? InWords(string said, CapabilitySnapshot snapshot)
+    {
+        var hits = snapshot.Search(said, CapabilityKinds.Orchestrator, 2);
+        return hits.Count == 1 || (hits.Count > 1 && hits[0].Score >= hits[1].Score * 1.5) ? hits[0].Capability : null;
+    }
+
+    /// <summary>
+    /// What exists that the person may have meant, by what each one handles rather than by its name alone: a member is chosen
+    /// for what it does. Empty when nothing of the workspace is close.
+    /// </summary>
+    private async Task<string> ClosestAsync(string reference, CancellationToken ct)
+    {
+        var found = await lookup.ListAsync(null, reference, 5, ct).ConfigureAwait(false);
+        if (found.Count == 0)
+            found = await lookup.ListAsync(null, null, 8, ct).ConfigureAwait(false);
+        return found.Count == 0 ? "" : " What exists: " + string.Join("; ", found.Select(e => $"{e.Kind} '{e.Name}'" + (string.IsNullOrWhiteSpace(e.Does) ? "" : $" — {e.Does}"))) + ".";
+    }
+
     private async Task<ChangesetEntity> FindEntityAsync(string reference, Work work, CancellationToken ct)
     {
         var inChangeset = work.ById(reference);
@@ -1290,7 +1534,7 @@ public sealed partial class OperationEngine(ICapabilityRegistry registry, IEntit
         }
 
         if (live is null)
-            throw Refuse("unknown_entity", $"There is no entity '{reference}' in this changeset or in the workspace.", "Create it with create_entity, or use an existing id or name. If you created it in a batch that was refused, nothing was created: send the create_entity again, in the same batch as what depends on it.");
+            throw Refuse("unknown_entity", $"There is no entity '{reference}' in this changeset or in the workspace.{await ClosestAsync(reference, ct).ConfigureAwait(false)}", "Create it with create_entity, or use an existing id or name. If you created it in a batch that was refused, nothing was created: send the create_entity again, in the same batch as what depends on it.");
 
         if (work.ById(live.Id) is { } already)
             return already;

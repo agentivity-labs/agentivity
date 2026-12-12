@@ -157,14 +157,21 @@ public static class McpToolRouter
     public static ValueTask<JsonObject> CallToolAsync(NodeConfig context, string portName, string resourceType, string toolName, JsonElement arguments, CancellationToken cancellationToken = default) =>
         CallToolAsync(context, [(portName, resourceType)], toolName, arguments, cancellationToken);
 
+    /// <summary>Calls the tool of that name among the resources on <paramref name="ports"/>, in the run of <paramref name="services"/>.</summary>
+    public static ValueTask<JsonObject> CallToolAsync(NodeConfig context, WorkflowRunServices? services, IReadOnlyList<(string Port, string ResourceType)> ports, string toolName, JsonElement arguments, CancellationToken cancellationToken = default) =>
+        CallToolCoreAsync(context, services, ports, toolName, arguments, cancellationToken);
+
     /// <summary>Calls the tool of that name among the resources on <paramref name="ports"/>.</summary>
-    public static async ValueTask<JsonObject> CallToolAsync(NodeConfig context, IReadOnlyList<(string Port, string ResourceType)> ports, string toolName, JsonElement arguments, CancellationToken cancellationToken = default)
+    public static ValueTask<JsonObject> CallToolAsync(NodeConfig context, IReadOnlyList<(string Port, string ResourceType)> ports, string toolName, JsonElement arguments, CancellationToken cancellationToken = default) =>
+        CallToolCoreAsync(context, null, ports, toolName, arguments, cancellationToken);
+
+    private static async ValueTask<JsonObject> CallToolCoreAsync(NodeConfig context, WorkflowRunServices? services, IReadOnlyList<(string Port, string ResourceType)> ports, string toolName, JsonElement arguments, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(ports);
         ArgumentException.ThrowIfNullOrWhiteSpace(toolName);
 
-        var bridges = ports.SelectMany(p => ResolveBridges(context, null, p.Port, p.ResourceType, cancellationToken)).ToList();
+        var bridges = ports.SelectMany(p => ResolveBridges(context, services, p.Port, p.ResourceType, cancellationToken)).ToList();
 
         foreach (var bridge in bridges)
         {
@@ -227,7 +234,7 @@ public static class McpToolRouter
             throw new InvalidOperationException($"Node '{binding.SourceNode.NodeType}' connected on port '{portName}' does not expose MCP tools.");
         }
 
-        var bridge = new InProcessMcpToolBridge(tool, binding);
+        var bridge = new InProcessMcpToolBridge(tool, binding.InRun(services?.Run));
 
         cache[cacheKey] = bridge;
         return bridge;

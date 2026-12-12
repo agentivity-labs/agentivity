@@ -19,6 +19,11 @@ public sealed class WorkflowResumableEngine(WorkflowEngine workflowEngine, ILogg
     // A workflow keeps its place only where it stops to wait (a person, a run it called): cut off mid-step, it is run again.
     public bool RecoversInterrupted => false;
 
+    // Paused, it stops between two steps and is saved like a wait: taken up again from there, the server restarted or not.
+    public bool SuspendsOnRequest => true;
+
+    public ValueTask SuspendAsync(RunContext run, CancellationToken ct) => workflowEngine.SuspendAsync(run.RunId);
+
     public async ValueTask<Task> ReenterAsync(RunContext run, InteractionResponse? response, CancellationToken ct)
     {
         if (!Guid.TryParse(run.RunId, out var runGuid))

@@ -233,6 +233,23 @@ public static class WorkflowsEndpoints
         )
             .WithSummary("Get a workflow definition");
 
+        // What a workflow reads from what it is started with: what an agent gives the workflow it runs as a tool, or a caller.
+        v1.MapGet(
+            "/workflows/{id}/start-inputs",
+            async (string id, WorkflowService workflowService, CancellationToken cancellationToken) =>
+            {
+                var workflow = await workflowService.GetByIdAsync(id, cancellationToken).ConfigureAwait(false);
+                if (workflow is null)
+                {
+                    return ApiEndpointHelpers.ApiNotFound(code: "workflow_not_found", userMessage: "This workflow could not be found.", detail: $"Workflow '{id}' not found.", context: new { id });
+                }
+
+                return Results.Ok(WorkflowStartInputs.Of(workflow).Select(i => new { name = i.Name, type = i.Type, required = i.Required, description = i.Description, format = i.Format }));
+            }
+        )
+            .WithExamples(response: """[{"name":"customer","type":"string","required":true,"description":"Read by the step \"Record the booking\".","format":null}]""")
+            .WithSummary("List what a workflow reads from what it is started with");
+
         // Returns stale input keys per node (editor uses this on workflow load)
         v1.MapGet(
             "/workflows/{id}/stale-inputs",

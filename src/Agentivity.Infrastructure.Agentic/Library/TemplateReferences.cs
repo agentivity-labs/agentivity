@@ -50,7 +50,7 @@ public static class TemplateReferences
 
         var nodeType = (node["nodeType"] as JsonValue)?.GetValue<string>()?.ToLowerInvariant() ?? string.Empty;
         // The steps that call something of the library name it by its id, in the same input.
-        if (Agentivity.Infrastructure.Workflows.Nodes.LibraryCallSteps.KindOf(nodeType) is { } kind && Text(Agentivity.Infrastructure.Workflows.Nodes.LibraryCallSteps.EntityInput) is { } called)
+        if (Agentivity.Infrastructure.Workflows.Nodes.LibraryCallSteps.CalledKindOf(nodeType) is { } kind && Text(Agentivity.Infrastructure.Workflows.Nodes.LibraryCallSteps.EntityInput) is { } called)
         {
             yield return new NodeReference(inputs, Agentivity.Infrastructure.Workflows.Nodes.LibraryCallSteps.EntityInput, called, [LibraryKinds.Of(kind)], null);
         }

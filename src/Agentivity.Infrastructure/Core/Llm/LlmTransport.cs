@@ -45,7 +45,10 @@ internal sealed class HttpLlmTransport : ILlmTransport
     public async Task<LlmWireReply> SendAsync(LlmWireRequest request, CancellationToken cancellationToken)
     {
         var httpClient = _httpClientFactory.CreateClient();
-        httpClient.Timeout = RequestTimeout;
+        // Anthropic is streamed: its answer is given up only when it goes silent, not after a fixed time (see AnthropicStream).
+        var streamed = AnthropicStream.Applies(request);
+        httpClient.Timeout = streamed ? AnthropicStream.Longest : RequestTimeout;
+        var body = streamed ? new Dictionary<string, object?>(request.Body) { ["stream"] = true } : request.Body;
         var endpoint = $"{_baseUrl}{request.Path}";
         // A key may travel in the query (Gemini's does): what is logged stops before it.
         var shownEndpoint = endpoint.Split('?')[0];
@@ -57,7 +60,9 @@ internal sealed class HttpLlmTransport : ILlmTransport
         }
 
         httpRequest.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
-        var requestJson = JsonSerializer.Serialize(request.Body, SerializerOptions);
+        if (streamed)
+            httpRequest.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
+        var requestJson = JsonSerializer.Serialize(body, SerializerOptions);
         httpRequest.Content = new StringContent(requestJson, Encoding.UTF8, "application/json");
 
         _logger.LogDebug("[LLM][{Provider}] --> {Endpoint} chars={Chars}", request.Provider, shownEndpoint, requestJson.Length);
@@ -65,13 +70,16 @@ internal sealed class HttpLlmTransport : ILlmTransport
 
         try
         {
-            using var httpResponse = await httpClient.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-            var responseBody = await httpResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            using var httpResponse = await httpClient.SendAsync(httpRequest, streamed ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+            // A provider (or a proxy before it) that answers at once instead of streaming is read as it is.
+            var responseBody = streamed && httpResponse.IsSuccessStatusCode && httpResponse.Content.Headers.ContentType?.MediaType == "text/event-stream"
+                ? await AnthropicStream.ReadAsync(await httpResponse.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false)
+                : await httpResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
             if (!httpResponse.IsSuccessStatusCode)
             {
                 _logger.LogError("{Provider} API error: {StatusCode} {Body}", request.Provider, httpResponse.StatusCode, responseBody);
-                return new LlmWireReply(OperationResult<string>.Failure(LlmProviderError.Describe(request.Provider, httpResponse.StatusCode, ErrorMessageOf(responseBody))), httpResponse.StatusCode == HttpStatusCode.BadRequest);
+                return new LlmWireReply(OperationResult<string>.Failure(LlmProviderError.Describe(request.Provider, httpResponse.StatusCode, ErrorMessageOf(responseBody), responseBody)), httpResponse.StatusCode == HttpStatusCode.BadRequest);
             }
 
             TryExtractUsage(responseBody, out var promptTokens, out var completionTokens, out var totalTokens);
@@ -85,6 +93,11 @@ internal sealed class HttpLlmTransport : ILlmTransport
             _logger.LogError(ex, "{Provider} API request failed", request.Provider);
             return new LlmWireReply(OperationResult<string>.Failure($"{request.Provider} request failed: {ex.Message}"), WasBadRequest: false);
         }
+        catch (TimeoutException ex)
+        {
+            _logger.LogError(ex, "{Provider} API stream went silent", request.Provider);
+            return new LlmWireReply(OperationResult<string>.Failure($"{request.Provider} stopped answering: {ex.Message}"), WasBadRequest: false);
+        }
         catch (TaskCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "{Provider} API request was canceled by the caller", request.Provider);
@@ -92,8 +105,9 @@ internal sealed class HttpLlmTransport : ILlmTransport
         }
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogError(ex, "{Provider} API request timed out after {Timeout}", request.Provider, RequestTimeout);
-            return new LlmWireReply(OperationResult<string>.Failure($"{request.Provider} request timed out after {RequestTimeout.TotalSeconds}s. The model may need more time for complex prompts."), WasBadRequest: false);
+            var limit = streamed ? AnthropicStream.Longest : RequestTimeout;
+            _logger.LogError(ex, "{Provider} API request timed out after {Timeout}", request.Provider, limit);
+            return new LlmWireReply(OperationResult<string>.Failure($"{request.Provider} request timed out after {limit.TotalSeconds}s. The model may need more time for complex prompts."), WasBadRequest: false);
         }
     }
 
@@ -105,7 +119,16 @@ internal sealed class HttpLlmTransport : ILlmTransport
             using var doc = JsonDocument.Parse(responseBody);
             if (doc.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var message))
             {
-                return message.GetString() ?? responseBody;
+                var said = message.GetString() ?? responseBody;
+                // A router (OpenRouter) says only "Provider returned error": what the model's provider answered is in metadata.raw, and
+                // that is what names the cause (a setting the model refuses, a request too long).
+                if (error.TryGetProperty("metadata", out var metadata) && metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("raw", out var raw) && raw.ValueKind == JsonValueKind.String && raw.GetString() is { Length: > 0 } upstream)
+                {
+                    var who = metadata.TryGetProperty("provider_name", out var name) && name.ValueKind == JsonValueKind.String ? $" ({name.GetString()})" : "";
+                    return $"{said}{who}: {ErrorMessageOf(upstream)}";
+                }
+
+                return said;
             }
         }
         catch (JsonException) { }

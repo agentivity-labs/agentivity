@@ -31,8 +31,11 @@ public sealed class LocalCapabilityEmbedder(IServiceProvider services, ILogger<L
 
             try
             {
-                // Resolving the service is what loads (and, if need be, downloads) the model: do it off the caller's thread.
-                _service = await Task.Run(() => services.GetService<LocalEmbeddingService>(), cancellationToken).ConfigureAwait(false);
+                // The service loads (and, if need be, downloads) the model once, off the caller's thread; this waits for that load.
+                var service = services.GetService<LocalEmbeddingService>();
+                if (service is not null)
+                    _ = await service.EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
+                _service = service;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

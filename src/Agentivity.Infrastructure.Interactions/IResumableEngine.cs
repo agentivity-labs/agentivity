@@ -40,4 +40,18 @@ public interface IResumableEngine
     /// recover it is refused, with why, rather than answered as if it went on.
     /// </summary>
     bool RecoversInterrupted => true;
+
+    /// <summary>
+    /// Whether a run of this kind can be paused durably (<see cref="SuspendAsync"/>): it stops at its next safe point, keeps where
+    /// it stands, and is taken up again from there (<see cref="DurableRunService.ResumePausedAsync"/>), the server restarted or not.
+    /// False: it keeps no such point, and is not paused through <see cref="DurableRunService.PauseAsync"/>.
+    /// </summary>
+    bool SuspendsOnRequest => false;
+
+    /// <summary>
+    /// Asks <paramref name="run"/>, going on, to stop at its next safe point: what is in progress goes to its end, nothing new
+    /// starts, where it stands is saved, and the run ends as <see cref="Agentivity.Domain.Run.RunStatus.Paused"/>. Returns once
+    /// asked, not once stopped. Only called when <see cref="SuspendsOnRequest"/>.
+    /// </summary>
+    ValueTask SuspendAsync(RunContext run, CancellationToken ct) => ValueTask.CompletedTask;
 }

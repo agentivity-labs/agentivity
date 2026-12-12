@@ -17,7 +17,10 @@ public static class ServiceCollectionExtensions
         // Single resume path for every run kind — engines contribute IResumableEngine implementations.
         services.TryAddSingleton<DurableRunService>();
         services.TryAddSingleton<IInteractionBridge, InteractionBridge>();
-        services.TryAddSingleton<IInteractionThreadStore, FileInteractionThreadStore>();
+        services.TryAddSingleton<FileInteractionThreadStore>();
+        services.TryAddSingleton<IInteractionThreadStore>(sp => sp.GetRequiredService<FileInteractionThreadStore>());
+        // The cleanup of the history forgets an execution's conversations with it.
+        services.AddSingleton<Agentivity.Infrastructure.Execution.History.IExecutionHistoryPart>(sp => sp.GetRequiredService<FileInteractionThreadStore>());
         return services;
     }
 }

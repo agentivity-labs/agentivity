@@ -108,6 +108,12 @@ public abstract class BaseInteractionNode : BaseNode
         DefineResourceInputPort("channel", "Channel", ResourcePortCategory.InteractionChannel, "Interaction channel (Slack, Email, Forms, etc.)");
     }
 
+    /// <summary>
+    /// The run's state key that says the message the run started with is no longer anyone's answer: a form has taken it, or a
+    /// person has been asked a question since.
+    /// </summary>
+    public const string StartMessageTakenKey = "__start_message_answered_form";
+
     /// <summary>Resolves the channel configuration from the connected resource node.</summary>
     protected ChannelBinding ResolveChannel(NodeConfig config)
     {
@@ -134,6 +140,12 @@ public abstract class BaseInteractionNode : BaseNode
             config.State.Remove(responseKey);
             return MapResponse(response);
         }
+
+        // From the moment a person is actually asked something, the message the run started with is spent: it was the start of
+        // the run, or the answer of its first question, and nothing after that. Without this, a run whose first form asked for
+        // three fields left it unclaimed, and a single-field form further along — a branch the person never even saw on screen —
+        // was answered with it: the person's own answer lost, and the start message read as the answer by the next step.
+        config.State[StartMessageTakenKey] = true;
 
         // First execution: resolve channel and dispatch request
         var channel = ResolveChannel(config);

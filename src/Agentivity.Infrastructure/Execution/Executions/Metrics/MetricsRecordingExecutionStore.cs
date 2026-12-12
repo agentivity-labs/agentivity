@@ -33,6 +33,9 @@ public sealed class MetricsRecordingExecutionStore(IExecutionRecordStore inner, 
     public async ValueTask<IReadOnlyList<ExecutionRecord>> ListByStatesAsync(IReadOnlyCollection<string> states, CancellationToken ct = default) =>
         await _inner.ListByStatesAsync(states, ct).ConfigureAwait(false);
 
+    public ValueTask<IReadOnlyList<ExecutionRecord>> ListAsync(ExecutionQuery query, CancellationToken ct = default) =>
+        _inner.ListAsync(query, ct);
+
     // ── IStore<ExecutionRecord> ─────────────────────────────────────────────
 
     public async ValueTask AddAsync(ExecutionRecord record, CancellationToken cancellationToken = default)

@@ -3,6 +3,7 @@ using Agentivity.Domain.Common;
 using Agentivity.Infrastructure.Arguments;
 using Agentivity.Infrastructure.Core.Llm;
 using Agentivity.Infrastructure.Core.Llm.Recovery;
+using Agentivity.Infrastructure.Workflow.Catalog.Services.App.Connectors;
 using Agentivity.Infrastructure.Workflows.Nodes;
 using Agentivity.Infrastructure.Workflows.Resources;
 using Microsoft.Extensions.Logging;
@@ -36,7 +37,14 @@ public abstract class BaseLlmModelNode : ResourceNode, ILlmProvider
         DefineResourceOutputPort("resource", "LLM Model", ResourcePortCategory.LlmModel, maxConnections: -1);
 
         DefineCredentialsInput("credentials", credentialsTemplateId, "Provider credentials", ui: new ArgumentUiMetadata { Group = "Connection", Order = 10 }, required: true);
-        DefineInput("model", ArgumentType.Text, "Model override (leave empty to use credential default)", "", ui: new ArgumentUiMetadata { Group = "Defaults", Order = 20 }, required: false);
+        DefineInput(
+            "model",
+            ArgumentType.Text,
+            "Model override (leave empty to use credential default): chosen in the list of the models the connection can use, or typed",
+            "",
+            ui: new ArgumentUiMetadata { Group = "Defaults", Order = 20, LiveList = ConnectionModelsList.Id, LiveListCredentials = "credentials" },
+            required: false
+        );
 
         DefineInput("max_tokens", ArgumentType.Number, "Maximum tokens in response (leave empty to let the model decide)", ui: new ArgumentUiMetadata { Group = "Defaults", Order = 30 }, required: false);
         DefineInput("top_p", ArgumentType.Number, "Nucleus sampling 0.0–1.0 (default: 1.0)", 1.0, ui: new ArgumentUiMetadata { Group = "Sampling", Order = 50 }, required: false);

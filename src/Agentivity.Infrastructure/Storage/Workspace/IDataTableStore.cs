@@ -76,6 +76,14 @@ public interface IDataTableStore
     /// </summary>
     ValueTask<DataTableQueryResult> QueryAsync(DataTableSchema schema, string tableName, string sql, int? maxRows, TimeSpan timeout, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// One read-only SQL SELECT on the table that the platform wrote itself — figures and rows made of what
+    /// a person chose, every name and value quoted — never a text an agent or a person wrote: read only and stopped after
+    /// <paramref name="timeout"/> as <see cref="QueryAsync"/>, without the role of the table a written query needs.
+    /// </summary>
+    ValueTask<DataTableQueryResult> QueryWrittenByPlatformAsync(DataTableSchema schema, string tableName, string sql, int? maxRows, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        QueryAsync(schema, tableName, sql, maxRows, timeout, cancellationToken);
+
     /// <summary>How many rows have a value in the column <paramref name="column"/> (0 when the table has not been made).</summary>
     ValueTask<long> CountValuesAsync(DataTableSchema schema, string column, CancellationToken cancellationToken = default);
 
@@ -94,3 +102,29 @@ public sealed record DataTablePage(IReadOnlyList<DataTableRow> Rows, long Total)
 
 /// <summary>The rows of a table do not fit a new schema: the message names the row and says why. Nothing was changed.</summary>
 public sealed class DataTableRowsDoNotFitException(string why) : InvalidOperationException(why);
+
+/// <summary>
+/// A row that cannot be written as it is: a value that is not of its column's type, a required column with no value, a column the
+/// table does not have. Each reason names its column; nothing was written. The API answers 400 with them, an agent's tool gives
+/// them to the model.
+/// </summary>
+public sealed class DataTableRowRejectedException : InvalidOperationException, Agentivity.Infrastructure.Http.IUserFacingError
+{
+    public DataTableRowRejectedException(string tableName, IReadOnlyList<string> reasons)
+        : base($"The row was not written: {string.Join(" ", reasons.Select(r => r.EndsWith('.') ? r : r + "."))}")
+    {
+        TableName = tableName;
+        Reasons = reasons;
+    }
+
+    public string TableName { get; }
+
+    /// <summary>Each reason, naming its column.</summary>
+    public IReadOnlyList<string> Reasons { get; }
+
+    public int HttpStatus => 400;
+
+    public string Code => "datatable_row_invalid";
+
+    public string UserMessage => Message;
+}

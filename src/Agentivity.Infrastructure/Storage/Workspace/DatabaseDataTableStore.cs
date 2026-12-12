@@ -124,6 +124,10 @@ public abstract class DatabaseDataTableStore : IDataTableStore
 
     public abstract ValueTask<DataTableQueryResult> QueryAsync(DataTableSchema schema, string tableName, string sql, int? maxRows, TimeSpan timeout, CancellationToken cancellationToken = default);
 
+    /// <inheritdoc cref="IDataTableStore.QueryWrittenByPlatformAsync"/>
+    public virtual ValueTask<DataTableQueryResult> QueryWrittenByPlatformAsync(DataTableSchema schema, string tableName, string sql, int? maxRows, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        QueryAsync(schema, tableName, sql, maxRows, timeout, cancellationToken);
+
     /// <summary>After the table <paramref name="tableId"/> was dropped: what the database kept for it besides is let go.</summary>
     protected virtual Task AfterDropAsync(DbConnection connection, DbTransaction transaction, string tableId) => Task.CompletedTask;
 
@@ -164,7 +168,8 @@ public abstract class DatabaseDataTableStore : IDataTableStore
     public static string PhysicalName(string tableId) => "dt_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tableId))).ToLowerInvariant()[..24];
 
     /// <summary>A name as SQL reads it: between double quotes, a double quote in it doubled. Whatever it is, it stays a name.</summary>
-    protected static string Quote(string name) => "\"" + name.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+    /// <summary>The name of a table or a column, quoted. Written in one place for the whole workspace: see <see cref="SqlText.Name"/>.</summary>
+    protected static string Quote(string name) => SqlText.Name(name);
 
     private static Holds HoldsOf(DataTableColumn column) => column.Type switch
     {
@@ -373,13 +378,30 @@ public abstract class DatabaseDataTableStore : IDataTableStore
 
     // ── The rows ─────────────────────────────────────────────────────────
 
+    // A row is written as it is said, or not at all: a column the table does not have is refused, not left out (its value would be
+    // lost without a word); the columns every row has (id, dates) are the store's, and what is given for them is not taken.
+    private static void Check(DataTableSchema schema, IReadOnlyDictionary<string, object?> row, IEnumerable<string> given)
+    {
+        var reasons = new List<string>();
+        var unknown = given.Where(name => !schema.HasColumn(name) && !SystemColumns.Contains(name, StringComparer.OrdinalIgnoreCase)).ToList();
+        if (unknown.Count > 0)
+        {
+            var columns = schema.Columns.Count == 0 ? "none yet" : string.Join(", ", schema.Columns.Select(c => $"'{c.Name}'"));
+            reasons.Add(unknown.Count == 1
+                ? $"The table has no column '{unknown[0]}' (its columns: {columns})"
+                : $"The table has no columns {string.Join(", ", unknown.Select(u => $"'{u}'"))} (its columns: {columns})");
+        }
+
+        reasons.AddRange(schema.Validate(row.Where(p => !SystemColumns.Contains(p.Key, StringComparer.OrdinalIgnoreCase)).ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)));
+        if (reasons.Count > 0)
+            throw new DataTableRowRejectedException(schema.TableName, reasons);
+    }
+
     public async ValueTask<DataTableRow> InsertAsync(DataTableSchema schema, IReadOnlyDictionary<string, object?> values, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(values);
-        var errors = schema.Validate(values);
-        if (errors.Count > 0)
-            throw new InvalidOperationException($"Validation failed: {string.Join("; ", errors)}");
+        Check(schema, values, values.Keys);
 
         var data = schema.CoerceValues(values);
         var now = DateTime.UtcNow;
@@ -500,9 +522,7 @@ public abstract class DatabaseDataTableStore : IDataTableStore
         var merged = new Dictionary<string, object?>(current.Data, StringComparer.OrdinalIgnoreCase);
         foreach (var (key, value) in updates)
             merged[key] = value;
-        var errors = schema.Validate(merged);
-        if (errors.Count > 0)
-            throw new InvalidOperationException($"Validation failed: {string.Join("; ", errors)}");
+        Check(schema, merged, updates.Keys);
 
         // Only the columns it names: the others keep their values, whatever their defaults.
         var changed = updates.Keys.Select(schema.GetColumn).OfType<DataTableColumn>().ToList();

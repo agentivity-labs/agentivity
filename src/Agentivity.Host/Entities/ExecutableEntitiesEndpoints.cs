@@ -4,6 +4,7 @@ using Agentivity.Domain.Team;
 using Agentivity.Infrastructure.Agentic;
 using Agentivity.Infrastructure.Execution.Executable;
 using Agentivity.Infrastructure.Http;
+using Agentivity.Infrastructure.Identity;
 using Agentivity.Infrastructure.Repository.Entities;
 using Agentivity.Infrastructure.Workflows;
 using Microsoft.AspNetCore.Builder;
@@ -42,6 +43,7 @@ internal static class ExecutableEntitiesEndpoints
                     [FromServices] IEntityRepository<AgentEntity> agents,
                     [FromServices] IEntityRepository<TeamEntity> teams,
                     [FromServices] IEntityRepository<WorkflowEntity> workflows,
+                    HttpContext http,
                     CancellationToken ct
                 ) =>
                 {
@@ -80,6 +82,11 @@ internal static class ExecutableEntitiesEndpoints
                             .ToList();
                     }
 
+                    // Through an App, only what it opens (chosen ones, whole spaces, every Solution), and not how the library is kept.
+                    var reach = await Agentivity.Infrastructure.Identity.AppReach.OfAsync(http, ct).ConfigureAwait(false);
+                    if (reach is not null)
+                        items = items.Where(u => reach.Contains(u.Id)).ToList();
+
                     // Every domain (agent, team, workflow) is backed by IEntityRepository<T> —
                     // folders/browse work uniformly across all three, so FolderName is resolved
                     // the same way regardless of kind.
@@ -96,12 +103,14 @@ internal static class ExecutableEntitiesEndpoints
                         Tags: u.Tags,
                         Inputs: u.Inputs.Select(MapPort).ToList(),
                         Outputs: u.Outputs.Select(MapPort).ToList(),
-                        FolderName: entityFolderName.GetValueOrDefault(u.Id)
+                        FolderName: reach is null ? entityFolderName.GetValueOrDefault(u.Id) : null
                     )));
                 }
             )
+            .ForApps(Agentivity.Infrastructure.Identity.AppAccess.WhatItOpens)
             .WithName("ListExecutableEntities")
-            .WithSummary("List all executable entities (agents, teams, workflows) from the library, optionally filtered by tag")
+            .WithExamples(response: """[{"id":"b7c1d2e3-0000-4a5b-8c9d-0e1f2a3b4c5d","displayName":"Invoice Checker","kind":"workflow","role":"","tags":[],"inputs":[{"name":"input","type":"text","description":"Workflow input"}],"outputs":[{"name":"output","type":"text","description":"Workflow output"}],"folderName":null}]""")
+            .WithSummary("List the executable entities (agents, teams, workflows) of the library, optionally filtered by tag; with an API key, the Solutions it opens")
             .WithTags("Entities");
 
         // GET /api/v1/entities/using?asset=<id>&asset=<id> — for each asset, the agents and workflows that use it.

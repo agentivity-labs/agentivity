@@ -10,8 +10,9 @@ public sealed class ResourceBinding : IResourceBindingReader
 {
     private readonly IDictionary<string, object?>? _state;
 
-    public ResourceBinding(string sourceNodeId, string sourcePort, WorkflowNodeDefinition sourceNode, string resourceType, IDictionary<string, object?>? state = null, WorkflowEntity? definition = null)
+    public ResourceBinding(string sourceNodeId, string sourcePort, WorkflowNodeDefinition sourceNode, string resourceType, IDictionary<string, object?>? state = null, WorkflowEntity? definition = null, Agentivity.Infrastructure.Execution.Runs.RunContext? run = null)
     {
+        Run = run;
         SourceNodeId = sourceNodeId ?? throw new ArgumentNullException(nameof(sourceNodeId));
         SourcePort = string.IsNullOrWhiteSpace(sourcePort) ? throw new ArgumentException("Source port is required", nameof(sourcePort)) : sourcePort;
         SourceNode = sourceNode ?? throw new ArgumentNullException(nameof(sourceNode));
@@ -35,6 +36,15 @@ public sealed class ResourceBinding : IResourceBindingReader
     /// bindings constructed without graph context (e.g. <c>AgUiCapabilityResolver</c>'s probes).
     /// </summary>
     public WorkflowEntity? Definition { get; }
+
+    /// <summary>
+    /// The run the resource is used in (the run of the agent's turn, of the workflow), when known: what a tool calls (a workflow of
+    /// the library) runs under it, in its execution, as what a step calls runs under the run of its workflow.
+    /// </summary>
+    public Agentivity.Infrastructure.Execution.Runs.RunContext? Run { get; }
+
+    /// <summary>The same binding, used in <paramref name="run"/>.</summary>
+    public ResourceBinding InRun(Agentivity.Infrastructure.Execution.Runs.RunContext? run) => run is null || ReferenceEquals(run, Run) ? this : new(SourceNodeId, SourcePort, SourceNode, ResourceType, _state, Definition, run);
 
     /// <summary>Shared run state, when available — see <see cref="Definition"/> for why this is exposed.</summary>
     public IDictionary<string, object?>? State => _state;
@@ -66,7 +76,13 @@ public sealed class ResourceBinding : IResourceBindingReader
         if (_state != null)
         {
             var resolved = ArgumentValueResolver.Resolve(value.Value, _state);
-            result = resolved?.ToString();
+            // A list read from the data (the people who answer, say) is its items, separated by commas.
+            result = resolved switch
+            {
+                string text => text,
+                System.Collections.IEnumerable items => string.Join(", ", items.Cast<object?>().Select(i => i?.ToString()).Where(i => !string.IsNullOrWhiteSpace(i))),
+                _ => resolved?.ToString(),
+            };
         }
         else
         {

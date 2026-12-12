@@ -9,7 +9,14 @@ public static class AgentPrompting
 - Never simulate tool calls in text, pseudo-code, XML tags, or markdown code blocks. Always use native tool calls.
 </tool_usage_guidance>
 """;
-    public const string SharedExecutionSystemPrompt = SharedToolUsageGuidance;
+    // Writing is the slow part of a model call: words that announce or retell the work cost time on every turn.
+    public const string SharedOutputGuidance = """
+<output_guidance>
+- Give your result directly. Do not announce what you are about to do, and do not retell the steps you took or the tools you called, unless you are asked to.
+- Keep every fact, figure, identifier and decision the reader needs: being brief never means leaving any of them out.
+</output_guidance>
+""";
+    public const string SharedExecutionSystemPrompt = SharedToolUsageGuidance + "\n" + SharedOutputGuidance;
     public const string DirectAnswerFinalizationPromptPrefix = "Answer the original user request directly now using the full conversation and all collected human input.";
 
     public static string BuildExecutionPolicySystemPrompt(IReadOnlyList<string> executionPromptRules)

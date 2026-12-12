@@ -111,21 +111,39 @@ public abstract class AbstractRepository<TEntity, TRecord> : IRepository<TEntity
     /// Write-through helper for subclasses that mutate a live entity in place (e.g. a state
     /// transition) and need to re-persist it without duplicating the best-effort try/catch.
     /// </summary>
+    /// <para>
+    /// The writes of one entity go one at a time, each taking its record at the moment it writes: two writes that crossed (a run
+    /// finishing while its checkpoint was being kept) used to land in the other order, the older one last, and the durable record
+    /// said "running" for a run done in memory — what the update of the workspace waits on, so it never came.
+    /// </para>
     protected async ValueTask Persist(TEntity entity, CancellationToken cancellationToken = default)
     {
         if (_store is null)
             return;
+        var gate = _writeLocks.GetOrAdd(_idSelector(entity), static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             await _store.AddAsync(entity.ToRecord(), cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception e)
         {
-            // Best-effort persistence — do not disrupt the caller.
+            // The caller goes on (best effort), but a record that does not follow its entity is said.
+            PersistFailed(entity, e);
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _updateLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    // One write at a time per entity (Persist): separate from _updateLocks, which a read-modify-write holds while it writes.
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _writeLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>A write of the entity's record failed: its durable record no longer says what it is. Subclasses say it.</summary>
+    protected virtual void PersistFailed(TEntity entity, Exception error) { }
 
     /// <summary>
     /// Atomic read-modify-write for a single entity: find it, let <paramref name="mutate"/> change

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Agentivity.Domain.Common;
 using Agentivity.Infrastructure.Arguments;
 using Agentivity.Infrastructure.Core;
+using Agentivity.Infrastructure.Storage.Files;
 using Agentivity.Infrastructure.Workflow.Catalog.Domain.WordPress;
 using Agentivity.Infrastructure.Workflow.Catalog.Services.App.CMS.Wordpress;
 using Agentivity.Infrastructure.Workflow.Services.CredentialsManagement;
@@ -30,6 +31,7 @@ public sealed class WordPressPublishMediaNode : ToolNode
 
         DefineMetadata("Publish Media to WordPress", "Uploads media files to WordPress media library.", "app.cms.wordpress", whenToUse: "To upload an image made or received by the workflow to the media library of a WordPress site, for example before Publish to WordPress uses it as the featured image. It needs WordPress site credentials.");
         DefineEffects(NodeEffects.WritesExternal);
+        DefineApp(new NodeApp("wordpress", "WordPress", NodeAppRole.Step, [new NodeAppOperation("media.upload", "Media: Upload", "Uploads a file to the WordPress media library.", Reads: false)], []));
 
         DefineInputPort("in", "In", "Entry point", maxConnections: 1);
         DefineOutputPort("out", "Out", "Default output port");
@@ -158,11 +160,19 @@ public sealed class WordPressPublishMediaNode : ToolNode
         ImageRef imageRef = ResolveImageRef(config, services);
         ImageRef cachedImage = await EnsureLocalImageAsync(imageRef, cancellationToken).ConfigureAwait(false);
         string? uploadPath = cachedImage.LocalPath;
+        string? copied = null;
 
         if (string.IsNullOrWhiteSpace(uploadPath) || !File.Exists(uploadPath))
         {
-            throw new InvalidOperationException("Workflow image reference does not provide a usable local file path.");
+            // Kept in an object store: the upload reads a file, so it gets a copy for the time of the call.
+            if ((await _cacheService.ReadBytesAsync(cachedImage.Id, cancellationToken).ConfigureAwait(false)
+                    ?? (Agentivity.Infrastructure.Storage.Files.FileStores.Current is { } files ? await files.ReadByIdAsync(cachedImage.Id, Agentivity.Infrastructure.Storage.Files.FileAreas.ImageSources, cancellationToken).ConfigureAwait(false) : null)) is not { } bytes)
+                throw new InvalidOperationException("Workflow image reference does not provide a usable local file path.");
+            copied = Path.Combine(Path.GetTempPath(), $"agentivity-wp-{Guid.NewGuid():N}{Path.GetExtension(cachedImage.FileName ?? ".png")}");
+            await File.WriteAllBytesAsync(copied, bytes, cancellationToken).ConfigureAwait(false);
+            uploadPath = copied;
         }
+        using var cleanup = copied is null ? null : new DeletedAfter(copied);
 
         string? title = ResolveOptionalText(config, services, "title");
         string? altText = ResolveOptionalText(config, services, "altText");
@@ -273,6 +283,12 @@ public sealed class WordPressPublishMediaNode : ToolNode
             return imageRef;
         }
 
+        // A file of the workspace (an upload, a file a step produced) that is an image.
+        if (FileRef.ImageOf(resolved) is { } fromFile)
+        {
+            return fromFile;
+        }
+
         // List<ImageRef> (legacy format)
         if (resolved is List<ImageRef> images && images.Count > 0)
         {
@@ -350,7 +366,22 @@ public sealed class WordPressPublishMediaNode : ToolNode
             return await _cacheService.CacheFromUrlAsync(imageRef.Url, imageRef.DesiredSize, cancellationToken).ConfigureAwait(false);
         }
 
+        // An image kept in the files of the workspace, known by its id only (a file of type image): read from there below.
+        if (!string.IsNullOrWhiteSpace(imageRef.Id))
+        {
+            return imageRef;
+        }
+
         throw new InvalidOperationException("Workflow image reference must contain either a local_path or url.");
+    }
+
+    // The copy of an image for the time of an upload: removed after it, whatever happened.
+    private sealed class DeletedAfter(string path) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { File.Delete(path); } catch (IOException) { }
+        }
     }
 
     private static string? ResolveOptionalText(NodeConfig config, WorkflowRunServices services, string name)

@@ -11,6 +11,40 @@ namespace Agentivity.Infrastructure.Repository.Entities;
 public static class WorkspaceFolderPaths
 {
     /// <summary>
+    /// The names of the folders from the top level down to <paramref name="folderId"/> in <paramref name="library"/>: empty for the
+    /// top level, null when the folder is not found.
+    /// </summary>
+    public static async Task<List<string>?> PathOfAsync<TEntity>(IEntityRepository<TEntity> library, string? folderId, CancellationToken cancellationToken = default)
+        where TEntity : Entity
+    {
+        ArgumentNullException.ThrowIfNull(library);
+        if (string.IsNullOrWhiteSpace(folderId))
+            return [];
+
+        // The tree is read from the top, one level at a time, until the folder is met.
+        var paths = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var level = new List<(string? Id, List<string> Path)> { (null, []) };
+        for (var depth = 0; depth < 20 && level.Count > 0; depth++)
+        {
+            var next = new List<(string? Id, List<string> Path)>();
+            foreach (var (parent, path) in level)
+            {
+                foreach (var folder in await library.ListFoldersAsync(parent, cancellationToken).ConfigureAwait(false))
+                {
+                    List<string> here = [.. path, folder.Name];
+                    if (string.Equals(folder.FolderId, folderId, StringComparison.OrdinalIgnoreCase))
+                        return here;
+                    next.Add((folder.FolderId, here));
+                }
+            }
+
+            level = next;
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// The folder at <paramref name="path"/> in <paramref name="library"/>, made where it does not exist yet. Null for the top
     /// level (an empty path). Names are matched whatever their case, so "Finance" is not made beside "finance".
     /// </summary>

@@ -35,6 +35,9 @@ public sealed class WorkflowValidator
         issues.AddRange(ValidatePotentialDeadlocks(workflow));
         issues.AddRange(ValidateConditionalBranches(workflow));
         issues.AddRange(ValidateCircularDependencies(workflow));
+        issues.AddRange(ValidateFirstOfValues(workflow));
+        issues.AddRange(ValidateChoicesFedByAgents(workflow));
+        issues.AddRange(ValidateListEntries(workflow));
 
         return new WorkflowValidationResult { Issues = issues };
     }
@@ -119,11 +122,16 @@ public sealed class WorkflowValidator
     private List<WorkflowValidationIssue> ValidateOrphanedNodes(WorkflowEntity workflow)
     {
         var issues = new List<WorkflowValidationIssue>();
+        var steps = workflow.Nodes.Count(node => !IsResourceNode(node.NodeType));
 
         foreach (var node in workflow.Nodes)
         {
             // Skip resource nodes (they don't need incoming connections)
             if (IsResourceNode(node.NodeType))
+                continue;
+
+            // The step the workflow starts from runs, even alone; so does a step that is alone in it, whether or not it is named as the start
+            if (string.Equals(node.Id, workflow.EntryNode, StringComparison.OrdinalIgnoreCase) || steps == 1)
                 continue;
 
             var hasIncoming = workflow.Connections.Any(c => c.To == node.Id);
@@ -291,7 +299,10 @@ public sealed class WorkflowValidator
             if (!visited.Contains(node.Id))
             {
                 var cycle = DetectCycle(workflow, node.Id, visited, recursionStack, new List<string>());
-                if (cycle != null && cycle.Count > 0)
+                // A walk that found a cycle stops there: what it was walking from is not being walked from any more.
+                recursionStack.Clear();
+                // A loop that goes through an If or a Switch has a way out: it is a loop, which the engine runs round by round.
+                if (cycle != null && cycle.Count > 0 && !cycle.Any(id => workflow.FindNode(id) is { } step && IsConditionalNode(step.NodeType)))
                 {
                     issues.Add(
                         new WorkflowValidationIssue
@@ -301,9 +312,9 @@ public sealed class WorkflowValidator
                             NodeId = cycle[0],
                             RelatedNodeIds = cycle,
                             Title = "Circular dependency detected",
-                            Description = $"A circular dependency was detected in the workflow: {string.Join(" → ", cycle)} → {cycle[0]}. " + "This will cause an infinite loop.",
-                            Impact = "❌ The workflow will loop infinitely and never complete.",
-                            Suggestion = "Remove one of the connections in the cycle or add a conditional exit point.",
+                            Description = $"A loop with no way out was detected in the workflow: {string.Join(" → ", cycle)} → {cycle[0]}. " + "Nothing in it decides to stop.",
+                            Impact = "❌ The workflow would go round until the most rounds a loop may, then fail.",
+                            Suggestion = "Put an If or a Switch in the loop, with one exit that leaves it, or remove the link that goes back.",
                             DocumentationUrl = "/docs/workflows/best-practices",
                         }
                     );
@@ -313,6 +324,201 @@ public sealed class WorkflowValidator
 
         return issues;
     }
+
+    /// <summary>
+    /// A First Of passes on only what its values say (value1 … value4): with none set, a step that reads what it gives gets
+    /// nothing. Found on a workflow the assistant built: the image never reached the step that fits it.
+    /// </summary>
+    private static List<WorkflowValidationIssue> ValidateFirstOfValues(WorkflowEntity workflow)
+    {
+        var issues = new List<WorkflowValidationIssue>();
+        foreach (var join in workflow.Nodes.Where(n => n.NodeType == "core.firstof"))
+        {
+            if (Enumerable.Range(1, 4).Any(i => join.GetParameter($"value{i}") is { ValueKind: System.Text.Json.JsonValueKind.String } value && !string.IsNullOrWhiteSpace(value.GetString())))
+                continue;
+
+            var reads = new System.Text.RegularExpressions.Regex(@"\{\{\s*" + System.Text.RegularExpressions.Regex.Escape(join.Id) + @"\.value\b");
+            var readers = workflow.Nodes.Where(n => n.Id != join.Id && reads.IsMatch(n.Parameters.GetRawText())).Select(n => n.Id).ToList();
+            if (readers.Count == 0)
+                continue;
+
+            issues.Add(
+                new WorkflowValidationIssue
+                {
+                    Code = "FIRSTOF_PASSES_NOTHING",
+                    Severity = ValidationSeverity.Warning,
+                    NodeId = join.Id,
+                    RelatedNodeIds = readers,
+                    Title = "First Of passes nothing on",
+                    Description = $"'{join.Id}' has no value set, yet {string.Join(", ", readers.Select(r => $"'{r}'"))} read what it gives: they will get nothing.",
+                    Impact = "⚠️ The steps after it run with an empty value.",
+                    Suggestion = "Set value1, value2… to what the step linked to input1, input2… gives, such as {{ draw.image }}.",
+                }
+            );
+        }
+
+        return issues;
+    }
+
+    /// <summary>
+    /// A choice of a step (a Size, a mode…) fed by a field of an agent's answer, <c>{{ agent.response.field }}</c>: the field
+    /// must be one of its values, so its format says so with an enum. Without one, the agent writes what it likes ("square,
+    /// 1024x1024"); with one outside the choice, the step refuses or falls back. Found on a workflow the assistant built.
+    /// </summary>
+    private List<WorkflowValidationIssue> ValidateChoicesFedByAgents(WorkflowEntity workflow)
+    {
+        var issues = new List<WorkflowValidationIssue>();
+        var byId = workflow.Nodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+        foreach (var node in workflow.Nodes)
+        {
+            if (!_availableNodes.TryGetValue(node.NodeType, out var available) || available is not BaseNode declared)
+                continue;
+            foreach (var input in declared.GetInputsWithMetadata().Where(i => i.Type == nameof(Agentivity.Domain.Arguments.ArgumentType.Choice) && i.Choices is { Count: > 0 }))
+            {
+                if (node.GetParameter(input.Name) is not { ValueKind: JsonValueKind.String } value || AgentField.Match(value.GetString() ?? "") is not { Success: true } match)
+                    continue;
+                var sourceId = match.Groups["source"].Value;
+                var field = match.Groups["field"].Value;
+                if (!byId.TryGetValue(sourceId, out var source) || FieldOf(source.GetParameter("response_schema"), field) is not { } property)
+                    continue;
+
+                var allowed = input.Choices!.Select(c => c.Value).ToList();
+                var reference = $"{{{{ {sourceId}.response.{field} }}}}";
+                if (!property.TryGetProperty("enum", out var enumeration) || enumeration.ValueKind != JsonValueKind.Array)
+                {
+                    issues.Add(ChoiceIssue("CHOICE_FED_BY_FREE_TEXT", ValidationSeverity.Warning, node, sourceId, input.Name, allowed,
+                        $"'{input.Name}' of '{node.Id}' takes one of its choices, but '{field}' of '{sourceId}' is free text: the agent may write anything.",
+                        $"Give '{field}' in the response_schema of '{sourceId}' an enum of these values: {string.Join(", ", allowed)}."));
+                    continue;
+                }
+
+                var outside = enumeration.EnumerateArray().Where(e => e.ValueKind != JsonValueKind.String || !allowed.Contains(e.GetString()!, StringComparer.OrdinalIgnoreCase)).Select(e => e.ToString()).ToList();
+                if (outside.Count > 0)
+                {
+                    issues.Add(ChoiceIssue("CHOICE_FED_OUTSIDE_ITS_VALUES", ValidationSeverity.Error, node, sourceId, input.Name, allowed,
+                        $"'{field}' of '{sourceId}' can be {string.Join(", ", outside.Select(o => $"'{o}'"))}, which '{input.Name}' of '{node.Id}' does not take ({reference}).",
+                        $"Keep in the enum of '{field}' only values '{input.Name}' takes: {string.Join(", ", allowed)}."));
+                    continue;
+                }
+
+                // Values the choice takes that the agent cannot give: an enum written from memory dropped one the step takes
+                // (portrait_medium, said not to exist). A value that needs other settings of the step (custom, with a width and
+                // a height) can be left out: the agent does not give those.
+                var given = enumeration.EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var needOthers = declared.GetInputsWithMetadata().SelectMany(i => i.Ui?.RequiredWhen is { } when && when.TryGetValue(input.Name, out var values) ? values : []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var missing = allowed.Where(v => !given.Contains(v) && !needOthers.Contains(v)).ToList();
+                if (missing.Count > 0)
+                    issues.Add(ChoiceIssue("CHOICE_FED_WITH_VALUES_MISSING", ValidationSeverity.Warning, node, sourceId, input.Name, allowed,
+                        $"'{input.Name}' of '{node.Id}' also takes {string.Join(", ", missing.Select(m => $"'{m}'"))}, which the enum of '{field}' of '{sourceId}' leaves out ({reference}).",
+                        $"Add {string.Join(", ", missing)} to the enum of '{field}', unless the person asked to leave them out."));
+            }
+        }
+
+        return issues;
+    }
+
+    /// <summary>
+    /// A list input whose entries are declared (the fields of a form, the rows of a card): each entry has the properties it
+    /// cannot do without, and a choice among its values. An entry the step cannot read stops it when it runs.
+    /// </summary>
+    private List<WorkflowValidationIssue> ValidateListEntries(WorkflowEntity workflow)
+    {
+        var issues = new List<WorkflowValidationIssue>();
+        foreach (var node in workflow.Nodes)
+        {
+            if (!_availableNodes.TryGetValue(node.NodeType, out var available) || available is not BaseNode declared)
+                continue;
+            foreach (var input in declared.GetInputsWithMetadata())
+            {
+                if (ListEntries.Of(input.Ui) is not { Count: > 0 } properties || node.GetParameter(input.Name) is not { } value)
+                    continue;
+                // A list given by an expression is read when the step runs.
+                if (value.ValueKind == JsonValueKind.String && (value.GetString() ?? "").TrimStart().StartsWith("{{", StringComparison.Ordinal))
+                    continue;
+
+                IReadOnlyList<JsonElement> entries;
+                try
+                {
+                    entries = ListEntries.Read(value, input.Name) ?? [];
+                }
+                catch (InvalidOperationException error)
+                {
+                    issues.Add(ListIssue(node, input.Name, error.Message, $"Give '{input.Name}' a JSON list of entries, each with: {ListEntries.Describe(properties)}."));
+                    continue;
+                }
+
+                foreach (var (entry, index) in entries.Select((e, i) => (e, i + 1)))
+                {
+                    foreach (var property in properties)
+                    {
+                        var has = entry.TryGetProperty(property.Key, out var given) && given.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined) && !(given.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(given.GetString()));
+                        if (!has)
+                        {
+                            if (property.Required)
+                                issues.Add(ListIssue(node, input.Name, $"Entry {index} of '{input.Name}' of '{node.Id}' has no '{property.Key}'.", $"Give it '{property.Key}': {property.Description}"));
+                            continue;
+                        }
+
+                        if (property.Choices is { Count: > 0 } choices && !(given.ValueKind == JsonValueKind.String && choices.Contains(given.GetString()!, StringComparer.OrdinalIgnoreCase)))
+                            issues.Add(ListIssue(node, input.Name, $"'{property.Key}' of entry {index} of '{input.Name}' of '{node.Id}' is {given}, which is not one of its values.", $"Make it one of: {string.Join(", ", choices)}."));
+                    }
+
+                    var unknown = entry.EnumerateObject().Select(p => p.Name).Where(n => !properties.Any(p => string.Equals(p.Key, n, StringComparison.OrdinalIgnoreCase))).ToList();
+                    if (unknown.Count > 0)
+                        issues.Add(ListIssue(node, input.Name, $"Entry {index} of '{input.Name}' of '{node.Id}' has {string.Join(", ", unknown.Select(u => $"'{u}'"))}, which an entry does not take: it is ignored.", $"An entry takes: {ListEntries.Describe(properties)}.", ValidationSeverity.Warning));
+                }
+            }
+        }
+
+        return issues;
+    }
+
+    private static WorkflowValidationIssue ListIssue(WorkflowNodeDefinition node, string input, string description, string suggestion, ValidationSeverity severity = ValidationSeverity.Error) =>
+        new()
+        {
+            Code = severity == ValidationSeverity.Error ? "LIST_ENTRY_INVALID" : "LIST_ENTRY_UNKNOWN_PROPERTY",
+            Severity = severity,
+            NodeId = node.Id,
+            Title = $"An entry of '{input}' cannot be read as it is",
+            Description = description,
+            Impact = severity == ValidationSeverity.Error ? "⚠️ The step stops when it runs." : "What it says is not used.",
+            Suggestion = suggestion,
+        };
+
+    private static readonly System.Text.RegularExpressions.Regex AgentField = new(@"^\s*\{\{\s*(?<source>[A-Za-z0-9_\-]+)\.(?:response\.)?(?<field>[A-Za-z0-9_]+)\s*\}\}\s*$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>The property of a field in a response_schema (as text or as JSON, bare or under "schema"); null when it is not there.</summary>
+    private static JsonElement? FieldOf(JsonElement? schema, string field)
+    {
+        if (schema is not { } given)
+            return null;
+        try
+        {
+            var root = given.ValueKind == JsonValueKind.String ? JsonDocument.Parse(given.GetString() ?? "").RootElement : given;
+            if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("properties", out _) && root.TryGetProperty("schema", out var inner))
+                root = inner;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("properties", out var properties) && properties.ValueKind == JsonValueKind.Object && properties.TryGetProperty(field, out var property) && property.ValueKind == JsonValueKind.Object
+                ? property.Clone()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static WorkflowValidationIssue ChoiceIssue(string code, ValidationSeverity severity, WorkflowNodeDefinition node, string sourceId, string input, IReadOnlyList<string> allowed, string description, string suggestion) =>
+        new()
+        {
+            Code = code,
+            Severity = severity,
+            NodeId = node.Id,
+            RelatedNodeIds = [sourceId],
+            Title = severity == ValidationSeverity.Error ? "A choice gets values it does not take" : "A choice is fed with free text",
+            Description = description,
+            Impact = $"⚠️ '{input}' takes only: {string.Join(", ", allowed)}.",
+            Suggestion = suggestion,
+        };
 
     // Helper methods
 
@@ -467,8 +673,8 @@ public sealed class WorkflowValidator
         recursionStack.Add(nodeId);
         path.Add(nodeId);
 
-        // Get outgoing connections
-        var outgoingConnections = workflow.Connections.Where(c => c.From == nodeId).ToList();
+        // Get outgoing connections: the flow only — a resource a step uses is not a step that comes after it
+        var outgoingConnections = workflow.Connections.Where(c => c.From == nodeId && WorkflowLoops.IsFlow(c)).ToList();
 
         foreach (var conn in outgoingConnections)
         {
@@ -484,7 +690,8 @@ public sealed class WorkflowValidator
             {
                 // Cycle detected
                 var cycleStart = path.IndexOf(nextNodeId);
-                return path.Skip(cycleStart).ToList();
+                if (cycleStart >= 0)
+                    return path.Skip(cycleStart).ToList();
             }
         }
 

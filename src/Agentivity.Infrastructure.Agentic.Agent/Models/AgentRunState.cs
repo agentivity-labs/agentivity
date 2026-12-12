@@ -52,6 +52,12 @@ public sealed class AgentRunState
     /// </summary>
     public string? OrchestrationAction { get; set; }
 
+    /// <summary>What the target of <see cref="OrchestrationHint"/> is about to do, in a few words for a customer, when the turn said it.</summary>
+    public string? OrchestrationActivity { get; set; }
+
+    /// <summary>The turn concluded with the job finished (see <see cref="TurnConclusionOutcome.JobFinished"/>).</summary>
+    public bool JobFinished { get; set; }
+
     /// <summary>
     /// True once this run has delivered content live — a <c>send</c>-mode human-loop call, or plain
     /// text dispatched by <see cref="Agentivity.Infrastructure.Agentic.Agent.AgentManifest.DispatchLiveContentAsync"/>
@@ -92,5 +98,8 @@ public sealed class AgentRunState
     /// Non-null when the agent is waiting for an external response before it can continue.
     /// </summary>
     public string? WaitingForToken { get; set; }
+
+    /// <summary>The tool calls the turn stopped on while a tool waited (a workflow that asks a person): made again when it goes on.</summary>
+    public IReadOnlyList<AgentPendingToolCall> WaitingToolCalls { get; set; } = [];
 
 }

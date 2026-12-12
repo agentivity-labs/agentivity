@@ -1,6 +1,9 @@
+using Agentivity.Infrastructure.Identity;
+using Agentivity.Infrastructure.Core.Llm.Usage;
 using Agentivity.Infrastructure.Modules;
 using Agentivity.Infrastructure.Storage.Workspace;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -31,6 +34,9 @@ public sealed class Module(bool enabled) : IModule
         // The Data Tables are real tables of the same file.
         services.TryAddSingleton<IDataTableStore>(sp => new SqliteDataTableStore(SqliteWorkspaceObjectStoreProvider.DatabasePathOf(sp.GetRequiredService<IConfiguration>())));
         services.TryAddSingleton<IKnowledgeBaseStore>(sp => new SqliteKnowledgeBaseStore(SqliteWorkspaceObjectStoreProvider.DatabasePathOf(sp.GetRequiredService<IConfiguration>())));
+        services.TryAddSingleton<Agentivity.Infrastructure.Execution.History.IHistoryStore>(sp => new SqliteHistoryStore(SqliteWorkspaceObjectStoreProvider.DatabasePathOf(sp.GetRequiredService<IConfiguration>())));
+        services.AddLlmUsage(sp => new SqliteLlmUsageStore(SqliteWorkspaceObjectStoreProvider.DatabasePathOf(sp.GetRequiredService<IConfiguration>())));
+        services.TryAddSingleton(sp => new LlmUsageDatabase(LlmUsageDatabase.Sqlite, Path.GetFullPath(SqliteWorkspaceObjectStoreProvider.DatabasePathOf(sp.GetRequiredService<IConfiguration>()))));
         // Where their rows were kept before, as JSON, in the same file — itself taking over those kept in files before that.
         services.TryAddSingleton<ITableRowsStorage>(sp =>
         {
@@ -40,5 +46,11 @@ public sealed class Module(bool enabled) : IModule
         });
     }
 
-    public void MapEndpoints(WebApplication app) { }
+    /// <summary>Where the workspace is kept: its SQLite file (for the owner, and for a copy of it).</summary>
+    public void MapEndpoints(WebApplication app) =>
+        Agentivity.Infrastructure.Http.ApiRouteGroups.MapV1(app).MapGet("/workspace/storage", () => Microsoft.AspNetCore.Http.Results.Ok(new { store = "sqlite" }))
+            .WithSummary("Where the workspace is kept (its SQLite file)")
+            .WithName("GetWorkspaceStorage")
+            .WithTags("Workspace")
+            .RequiresOwner();
 }

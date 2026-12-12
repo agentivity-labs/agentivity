@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using Agentivity.Infrastructure.Core;
 using Agentivity.Infrastructure.Execution.Executions;
+using Agentivity.Infrastructure.Execution.History;
 using Agentivity.Infrastructure.Stores;
 using Agentivity.Observability.Contracts.Events;
 using Microsoft.Extensions.Logging;
@@ -9,8 +10,30 @@ using Microsoft.Extensions.Options;
 
 namespace Agentivity.Infrastructure.Interactions;
 
-public sealed class FileInteractionThreadStore : IInteractionThreadStore
+/// <summary>
+/// The conversations of the executions: in memory, kept in the history of the workspace (its database: the thread, then one row per
+/// message) — or in one file per thread where there is no database (a test). The files kept before are taken into the database the
+/// first time.
+/// </summary>
+public sealed class FileInteractionThreadStore : IInteractionThreadStore, IExecutionHistoryPart
 {
+    // A conversation is finished when its execution is: no thread is ever closed on its own.
+    public bool Waits(string executionId, IReadOnlyCollection<string> runIds) => false;
+
+    public ValueTask ForgetAsync(string executionId, IReadOnlyCollection<string> runIds, CancellationToken cancellationToken = default)
+    {
+        foreach (var document in _threads.Values.Where(d => string.Equals(d.Thread.ExecutionId, executionId, StringComparison.OrdinalIgnoreCase) || runIds.Contains(d.Thread.RunId.ToString("D"), StringComparer.OrdinalIgnoreCase)).ToList())
+        {
+            _threads.TryRemove(document.Thread.Id, out _);
+            if (_history is null)
+            {
+                try { File.Delete(GetThreadFilePath(document.Thread.Id)); } catch (IOException ex) { _logger.LogWarning(ex, "Chat thread {ThreadId} could not be deleted", document.Thread.Id); }
+            }
+        }
+        return ValueTask.CompletedTask;
+    }
+
+    private readonly IHistoryStore? _history;
     private readonly ConcurrentDictionary<Guid, InteractionThreadDocument> _threads = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly string _threadsPath;
@@ -25,14 +48,70 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
         WriteIndented = true,
     };
 
-    public FileInteractionThreadStore(IOptions<InteractionThreadStorageOptions> options, ILogger<FileInteractionThreadStore> logger, IRunEventBus? eventBus = null, IExecutionRecordStore? executionStore = null)
+    public FileInteractionThreadStore(IOptions<InteractionThreadStorageOptions> options, ILogger<FileInteractionThreadStore> logger, IRunEventBus? eventBus = null, IExecutionRecordStore? executionStore = null, IHistoryStore? history = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _eventBus = eventBus;
         _executionStore = executionStore;
+        _history = history;
         _threadsPath = Path.Combine(PathResolver.Resolve(options.Value.StoragePath), "threads");
-        RestoreFromDisk();
+        if (history is null)
+            RestoreFromDisk();
+        else
+            // Once, as the store is made: the threads kept in files before go into the database, then all are read from it.
+            RestoreFromHistoryAsync(history).GetAwaiter().GetResult();
     }
+
+    private async Task RestoreFromHistoryAsync(IHistoryStore history)
+    {
+        HistoryTakeOver.RemoveOldAside(_threadsPath, _logger);
+        if (Directory.Exists(_threadsPath))
+        {
+            var (files, unreadable, fresh) = (0, 0, 0);
+            foreach (var file in Directory.EnumerateFiles(_threadsPath, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                files++;
+                try
+                {
+                    var document = JsonSerializer.Deserialize<InteractionThreadDocument>(await File.ReadAllTextAsync(file).ConfigureAwait(false), SerializerOptions);
+                    if (document?.Thread is null)
+                    {
+                        unreadable++;
+                        continue;
+                    }
+                    var messages = document.Messages.OrderBy(m => m.CreatedAt).ToList();
+                    fresh += await history.SaveManyAsync([ThreadRow(document.Thread), .. messages.Select((m, i) => MessageRow(document.Thread, m, i))], onlyNew: true).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is JsonException or IOException)
+                {
+                    unreadable++;
+                    _logger.LogWarning(ex, "{File} could not be read as a chat thread: left in its folder", file);
+                }
+            }
+            _logger.LogInformation("Chat threads: {Files} file(s) taken into the database, {New} new row(s), {Unreadable} unreadable", files, fresh, unreadable);
+            if (unreadable == 0)
+                HistoryTakeOver.Rename(_threadsPath, _logger);
+        }
+
+        var byThread = (await history.ListAsync(HistoryKinds.Message).ConfigureAwait(false)).GroupBy(r => r.ParentId ?? string.Empty).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+        foreach (var row in await history.ListAsync(HistoryKinds.Thread).ConfigureAwait(false))
+        {
+            if (JsonSerializer.Deserialize<InteractionThread>(row.Record, SerializerOptions) is not { } thread)
+                continue;
+            var messages = byThread.GetValueOrDefault(row.Id) is { } kept
+                ? kept.OrderBy(m => m.Seq).Select(m => JsonSerializer.Deserialize<ThreadMessage>(m.Record, SerializerOptions)).OfType<ThreadMessage>().OrderBy(m => m.CreatedAt).ToList()
+                : [];
+            _threads[thread.Id] = new InteractionThreadDocument { Thread = thread, Messages = messages };
+        }
+        if (!_threads.IsEmpty)
+            _logger.LogInformation("Restored {Count} chat threads from the database", _threads.Count);
+    }
+
+    private static HistoryRow ThreadRow(InteractionThread thread) =>
+        new(HistoryKinds.Thread, thread.Id.ToString("D"), thread.ExecutionId, thread.RunId.ToString("D"), null, thread.Status.ToString().ToLowerInvariant(), thread.CreatedAt, thread.UpdatedAt, JsonSerializer.Serialize(thread, SerializerOptions));
+
+    private static HistoryRow MessageRow(InteractionThread thread, ThreadMessage message, long seq) =>
+        new(HistoryKinds.Message, message.Id.ToString("D"), thread.ExecutionId, thread.Id.ToString("D"), null, null, message.CreatedAt, message.UpdatedAt ?? message.CreatedAt, JsonSerializer.Serialize(message, SerializerOptions), seq);
 
     public ValueTask<IReadOnlyList<InteractionThread>> ListThreadsAsync(Guid runId, CancellationToken cancellationToken = default)
     {
@@ -183,7 +262,7 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
             var normalized = message with { ThreadId = document.Thread.Id, RunId = document.Thread.RunId, Text = message.Text.Trim(), Metadata = new Dictionary<string, object?>(message.Metadata, StringComparer.OrdinalIgnoreCase) };
             var updated = document with { Thread = document.Thread with { UpdatedAt = normalized.CreatedAt }, Messages = [.. document.Messages, normalized] };
             _threads[threadId] = updated;
-            await PersistThreadAsync(updated, cancellationToken).ConfigureAwait(false);
+            await PersistThreadAsync(updated, cancellationToken, normalized).ConfigureAwait(false);
             PublishChatEvent(document.Thread.RunId, document.Thread.ExecutionId, RunEventKind.chat_thread_updated, new { threadId = threadId.ToString(), reason = "message_created" }, streamId: document.Thread.StreamId);
             PublishChatEvent(
                 document.Thread.RunId,
@@ -194,7 +273,7 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
                     threadId = threadId.ToString(),
                     messageId = normalized.Id.ToString(),
                     text = normalized.Text,
-                    role = normalized.AuthorType == ThreadAuthorType.Workflow ? "assistant" : "user",
+                    role = RoleOf(normalized.AuthorType),
                     executionId = document.Thread.ExecutionId,
                     blocks = normalized.Metadata.GetValueOrDefault("blocks"),
                     source = normalized.Metadata.GetValueOrDefault("interaction.source"),
@@ -222,7 +301,7 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
             var updatedMessage = message with { Text = text.Trim(), UpdatedAt = DateTimeOffset.UtcNow };
             var updatedDocument = ReplaceMessage(document, index, updatedMessage);
             _threads[threadId] = updatedDocument;
-            await PersistThreadAsync(updatedDocument, cancellationToken).ConfigureAwait(false);
+            await PersistThreadAsync(updatedDocument, cancellationToken, updatedMessage).ConfigureAwait(false);
             PublishChatEvent(document.Thread.RunId, document.Thread.ExecutionId, RunEventKind.chat_thread_updated, new { threadId = threadId.ToString(), reason = "message_updated" });
             PublishChatEvent(
                 document.Thread.RunId,
@@ -233,7 +312,7 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
                     threadId = threadId.ToString(),
                     messageId = updatedMessage.Id.ToString(),
                     text = updatedMessage.Text,
-                    role = updatedMessage.AuthorType == ThreadAuthorType.Workflow ? "assistant" : "user",
+                    role = RoleOf(updatedMessage.AuthorType),
                     executionId = document.Thread.ExecutionId,
                 }
             );
@@ -254,7 +333,7 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
             var deleted = message with { DeletedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow };
             var updatedDocument = ReplaceMessage(document, index, deleted);
             _threads[threadId] = updatedDocument;
-            await PersistThreadAsync(updatedDocument, cancellationToken).ConfigureAwait(false);
+            await PersistThreadAsync(updatedDocument, cancellationToken, deleted).ConfigureAwait(false);
             PublishChatEvent(document.Thread.RunId, document.Thread.ExecutionId, RunEventKind.chat_thread_updated, new { threadId = threadId.ToString(), reason = "message_deleted" });
             PublishChatEvent(
                 document.Thread.RunId,
@@ -296,10 +375,18 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
         await PersistThreadAsync(updated, cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask PersistThreadAsync(InteractionThreadDocument document, CancellationToken cancellationToken)
+    private async ValueTask PersistThreadAsync(InteractionThreadDocument document, CancellationToken cancellationToken, ThreadMessage? changed = null)
     {
         try
         {
+            if (_history is not null)
+            {
+                // The thread, and the one message that changed: a conversation is never written again whole.
+                await _history.SaveAsync(ThreadRow(document.Thread), cancellationToken).ConfigureAwait(false);
+                if (changed is not null)
+                    await _history.SaveAsync(MessageRow(document.Thread, changed, Math.Max(0, document.Messages.FindIndex(m => m.Id == changed.Id))), cancellationToken).ConfigureAwait(false);
+                return;
+            }
             Directory.CreateDirectory(_threadsPath);
             await using var stream = File.Create(GetThreadFilePath(document.Thread.Id));
             await JsonSerializer.SerializeAsync(stream, document, SerializerOptions, cancellationToken).ConfigureAwait(false);
@@ -378,4 +465,17 @@ public sealed class FileInteractionThreadStore : IInteractionThreadStore
         public required InteractionThread Thread { get; init; }
         public List<ThreadMessage> Messages { get; init; } = [];
     }
+
+    /// <summary>
+    /// The role a message is published with, by who wrote it: a person's is the user's; what an agent or a workflow says is the
+    /// assistant's, read as Markdown. An agent's message published as the user's was shown raw, in the person's bubble, until
+    /// the conversation was read again.
+    /// </summary>
+    private static string RoleOf(ThreadAuthorType author) =>
+        author switch
+        {
+            ThreadAuthorType.User => "user",
+            ThreadAuthorType.System => "system",
+            _ => "assistant",
+        };
 }

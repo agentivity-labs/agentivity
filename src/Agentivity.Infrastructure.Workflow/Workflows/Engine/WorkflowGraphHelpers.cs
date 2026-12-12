@@ -52,12 +52,14 @@ public sealed partial class WorkflowEngine
 
     private static bool IsResourceConnection(WorkflowConnection connection) => string.Equals(connection.FromPort, "resource", StringComparison.OrdinalIgnoreCase) || string.Equals(connection.ToPort, "resource", StringComparison.OrdinalIgnoreCase);
 
+    // What each step waits for before it first runs: a link back from further on (a loop) is not waited for, it comes later.
     private static Dictionary<string, IReadOnlyList<string>> BuildPredecessorMap(WorkflowEntity definition)
     {
         var map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var backLinks = WorkflowLoops.BackLinksOf(definition);
         foreach (var connection in definition.Connections)
         {
-            if (string.Equals(connection.FromPort, "resource", StringComparison.OrdinalIgnoreCase) || string.Equals(connection.ToPort, "resource", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(connection.FromPort, "resource", StringComparison.OrdinalIgnoreCase) || string.Equals(connection.ToPort, "resource", StringComparison.OrdinalIgnoreCase) || backLinks.Contains(connection))
             {
                 continue;
             }

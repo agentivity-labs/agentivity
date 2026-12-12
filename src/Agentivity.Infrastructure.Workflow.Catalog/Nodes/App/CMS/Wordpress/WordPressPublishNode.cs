@@ -27,6 +27,7 @@ public sealed class WordPressPublishNode : ToolNode
 
         DefineMetadata("Publish to WordPress", "Publishes content as a WordPress post with optional Elementor layout.", "app.cms.wordpress", whenToUse: "To put an article on a WordPress site, as a draft unless you set another status, from HTML or from an Elementor layout made by DSL to Elementor. It needs WordPress site credentials.");
         DefineEffects(NodeEffects.WritesExternal);
+        DefineApp(new NodeApp("wordpress", "WordPress", NodeAppRole.Step, [new NodeAppOperation("post.publish", "Post: Publish", "Publishes content as a WordPress post, a draft unless another status is set.", Reads: false)], []));
 
         DefineInputPort("in", "In", "Entry point", maxConnections: 1);
         DefineOutputPort("out", "Out", "Default output port");

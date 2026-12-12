@@ -1,3 +1,5 @@
+using Agentivity.Infrastructure.Storage.Files;
+using Agentivity.Domain.Run;
 using Agentivity.Domain.Workflow;
 using Agentivity.Infrastructure.Agentic.Agent;
 using Agentivity.Infrastructure.Agentic.Agent.Guardrails;
@@ -6,10 +8,13 @@ using Agentivity.Infrastructure.Arguments;
 using Agentivity.Infrastructure.Core.Llm;
 using Agentivity.Infrastructure.Execution.Runs;
 using Agentivity.Infrastructure.Fabric;
+using Agentivity.Infrastructure.Repository;
 using Agentivity.Infrastructure.Workflow.Catalog.Nodes.AI.Llm;
 using Agentivity.Infrastructure.Workflows;
 using Agentivity.Infrastructure.Workflows.Nodes;
+using Agentivity.Infrastructure.Workflows.Interactions;
 using Agentivity.Infrastructure.Workflows.Resources;
+using Agentivity.Observability.Abstractions;
 using Agentivity.Observability.Contracts;
 using Agentivity.Observability.Contracts.Correlation;
 using Agentivity.Observability.Contracts.Events;
@@ -26,13 +31,15 @@ public sealed partial class AiNode : BaseAINode, IWorkflowNodeReconfigurable
     private readonly AgentHost _agentEngineProxy;
     private readonly InteractionStore _interactionStore;
     private readonly IRunEventBus? _eventBus;
+    private readonly IRepository<RunContext, RunRecord>? _runs;
 
-    public AiNode(ILlmClientFactory llmClientFactory, InteractionStore interactionStore, AgentHost agentEngineProxy, ILogger<AiNode> logger, IRunEventBus? eventBus = null)
+    public AiNode(ILlmClientFactory llmClientFactory, InteractionStore interactionStore, AgentHost agentEngineProxy, ILogger<AiNode> logger, IRunEventBus? eventBus = null, IRepository<RunContext, RunRecord>? runs = null)
         : base("ai.node", llmClientFactory, logger)
     {
         _agentEngineProxy = agentEngineProxy ?? throw new ArgumentNullException(nameof(agentEngineProxy));
         _interactionStore = interactionStore ?? throw new ArgumentNullException(nameof(interactionStore));
         _eventBus = eventBus;
+        _runs = runs;
 
         DefineMetadata("AI Agent", "Runs a multi-step LLM agent with native tool calling, and searches the Knowledge Bases connected to it.", "ai.agents", whenToUse: "To have an AI work through a task step by step in this workflow, with the model, tools, knowledge and people you plug into it. Not for a single question and answer: use LLM Prompt instead; to reuse an agent saved in your library, use Agent.");
         DefineEffects(NodeEffects.Costs | NodeEffects.Delegates);
@@ -95,7 +102,7 @@ public sealed partial class AiNode : BaseAINode, IWorkflowNodeReconfigurable
         DefineInput(
             "images",
             ArgumentType.ImageRef,
-            "Optional image to attach to the initial prompt — only used by vision-capable models (GPT-4o, Claude, Gemini). Ignored by text-only models.",
+            "Files given to the model with the prompt: one or several, images (a photo, shown to a model that sees images) or documents (a PDF, a Word file, given by their text). Each is numbered and named, with its id, so the answer can say which is which.",
             ui: new ArgumentUiMetadata
             {
                 Tab = "General",
@@ -299,23 +306,58 @@ public sealed partial class AiNode : BaseAINode, IWorkflowNodeReconfigurable
             bool restoreSession = args.GetBoolean("restore_session") ?? true;
             bool persistSession = args.GetBoolean("persist_session") ?? true;
 
+            // The turn of this step is a run of its own: once it has ended (taken up on its own, what one of its tools waited on
+            // having come), what it gave is given back as it is; it is not run a second time.
+            var (runContext, stepRunKey, gave) = await StepRunAsync(config, services, ct).ConfigureAwait(false);
+            if (gave is not null)
+            {
+                config.State.Remove(stepRunKey);
+                return gave;
+            }
+
+            // What its tools call (a workflow of the library) runs under its run, as what any agent's tools call.
+            var agentServices = services.InRun(runContext);
+
             // ── Pre-run preparation ───────────────────────────────────────────
             PreparedAgentHumanLoopContext humanLoopContext = WorkflowHilProxy.PrepareHumanLoopContext(config, services);
 
             // ── Context-specific proxies ──────────────────────────────────────
             var sessionProxy = new WorkflowSessionProxy(config, services, args.GetText("session_id"), args.GetText("session_scope_hint"), restoreSession, persistSession);
-            var toolsProxy = new WorkflowToolsProxy(config, services);
+            var toolsProxy = new WorkflowToolsProxy(config, agentServices);
             var hilProxy = new WorkflowHilProxy(humanLoopContext, await sessionProxy.LoadAsync(ct).ConfigureAwait(false), config, services, _interactionStore);
             var traceProxy = new WorkflowTraceProxy(config, services);
 
-            var resolver = new DelegateAgentDefinitionResolver((_, _, resolveCt) => ResolveDefinitionAsync(args, config, services, _agentEngineProxy, agentCorrelation, resolveCt));
-            var agentExecutable = new AgentExecutable(agentDefinition: null, _agentEngineProxy, telemetryEmitter: services.TelemetryEmitter);
+            var resolver = new DelegateAgentDefinitionResolver((_, _, resolveCt) => ResolveDefinitionAsync(args, config, agentServices, _agentEngineProxy, agentCorrelation, resolveCt));
+            // The step's agent reports as the step of its workflow, as it always has, though its turn is a run of its own.
+            var stepTelemetry = services.TelemetryEmitter is { } emitter ? new StepTelemetry(emitter, agentCorrelation) : null;
+            var agentExecutable = new AgentExecutable(agentDefinition: null, _agentEngineProxy, telemetryEmitter: stepTelemetry);
 
-            var runContext = RunContext.FromCorrelationContext(agentCorrelation, RunKind.Workflow);
             var genericArgs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["input"] = args.GetText("prompt") };
 
             // ── Unified pipeline (resolve + run + persist) ─────────────────────
-            AgentRunResult result = await agentExecutable.ExecuteAgentAsync(genericArgs, runContext, toolsProxy, sessionProxy, hilProxy, traceProxy, humanLoopContext, resolver, ct).ConfigureAwait(false);
+            AgentRunResult result;
+            try
+            {
+                result = await agentExecutable.ExecuteAgentAsync(genericArgs, runContext, toolsProxy, sessionProxy, hilProxy, traceProxy, humanLoopContext, resolver, ct).ConfigureAwait(false);
+
+                // Its turn waits (with one of its tools): the workflow waits with the step, as for any step whose child waits.
+                if (result.Status == Agentivity.Infrastructure.Execution.Executable.ExecutableStatus.WaitingFor)
+                    throw new WorkflowWaitException(result.WaitingForToken ?? throw new InvalidOperationException($"The agent of step '{config.Node.Id}' waits, and does not say for what."), $"Workflow waiting: the agent of step '{config.Node.Id}' waits.");
+            }
+            catch (Exception stop) when (stop is WorkflowWaitException or RunPausedException)
+            {
+                // The turn stopped where it will be taken up again: its run is saved with where it stands.
+                await ChildRunLedger.SetStateAsync(_runs, runContext.RunId, stop is RunPausedException ? RunStatus.Paused : RunStatus.WaitingForInput, ct: CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException)
+            {
+                config.State.Remove(stepRunKey);
+                await ChildRunLedger.SetStateAsync(_runs, runContext.RunId, RunStatus.Failed, failure.Message, CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+            config.State.Remove(stepRunKey);
+            await ChildRunLedger.SetStateAsync(_runs, runContext.RunId, RunStatus.Completed, ct: ct).ConfigureAwait(false);
 
             SessionContext sessionContext = await sessionProxy.LoadAsync(ct).ConfigureAwait(false);
 
@@ -327,7 +369,7 @@ public sealed partial class AiNode : BaseAINode, IWorkflowNodeReconfigurable
             // with a different prompt, route to human review, or just continue. See EPIC-0462 P1-8.
             var guardrailWarningsJson = System.Text.Json.JsonSerializer.Serialize(result.GuardrailWarnings, AgentJsonSerializer.Options);
 
-            return NodeResult
+            var outputs = NodeResult
                 .Create()
                 .AddText("response", result.Response)
                 .AddText("finish_reason", result.FinishReason)
@@ -338,12 +380,62 @@ public sealed partial class AiNode : BaseAINode, IWorkflowNodeReconfigurable
                 .AddText("session_scope", sessionContext.Scope)
                 .AddBoolean("session_restored", sessionContext.Restored)
                 .AddNumber("session_message_count", result.PersistedMessageCount);
+
+            // What it gave is kept with its run: its workflow reads it there when it is taken up after the step on its own.
+            await KeepWhatItGaveAsync(runContext.RunId, outputs, ct).ConfigureAwait(false);
+            return outputs;
         }
         catch (Exception ex)
         {
             services.PublishStatus($"AI Node execution failed: {ex.Message}");
             throw;
         }
+    }
+
+    /// <summary>
+    /// The turn of this step is a run of its own, under the run of its workflow, as is any run an execution makes: where the turn
+    /// stands when it stops goes with it (see <see cref="RunConversation"/>), and the workflow taking the step up again finds it
+    /// under the same id, kept in the workflow's state, even after a restart. One per call of the step: an iteration of a loop
+    /// never takes up another's.
+    /// </summary>
+    private async ValueTask<(RunContext Run, string Key, NodeResult? Gave)> StepRunAsync(NodeConfig config, WorkflowRunServices services, CancellationToken ct)
+    {
+        var key = services.CallNumber is { } call ? $"__agent_step_run_{config.Node.Id}_{call}" : $"__agent_step_run_{config.Node.Id}";
+        var runId = config.State.TryGetValue(key, out var kept) && kept is string id && !string.IsNullOrWhiteSpace(id) ? id : Guid.NewGuid().ToString("D");
+        config.State[key] = runId;
+
+        if (_runs is not null && await _runs.FindAsync(runId, ct).ConfigureAwait(false) is { Status: RunStatus.Completed } ended && WorkflowStepRun.Of(ended)?.Gave() is { } outputs)
+        {
+            var gave = NodeResult.Create();
+            foreach (var (name, value) in outputs)
+                gave[name] = value;
+            return (ended, key, gave);
+        }
+
+        // Under the live run of its workflow, in its execution: a run is never made out of the ids of the telemetry, which are
+        // only for the logs. A step run outside of a workflow engine has a run of its own.
+        var workflowRun = services.Run ?? RunContext.StartNew(RunKind.Workflow, config.Definition.Id);
+        var run = workflowRun.CreateChild(RunKind.Agent, config.Node.Id, stepId: config.Node.Id, runId: runId);
+        // Its run holds its step: it can be taken up on its own, the step built again as its workflow builds it.
+        run.SetPayload(WorkflowStepRun.PayloadType, new WorkflowStepRun(config.Definition.Id, config.Node.Id, services.CallNumber).ToRecord());
+        await ChildRunLedger.RegisterAsync(_runs, run, ct).ConfigureAwait(false);
+        await ChildRunLedger.SetStateAsync(_runs, run.RunId, RunStatus.Running, ct: ct).ConfigureAwait(false);
+        return (run, key, null);
+    }
+
+    private async ValueTask KeepWhatItGaveAsync(string runId, NodeResult outputs, CancellationToken ct)
+    {
+        if (_runs is null || await _runs.FindAsync(runId, ct).ConfigureAwait(false) is not { } run || WorkflowStepRun.Of(run) is not { } step)
+            return;
+        run.SetPayload(WorkflowStepRun.PayloadType, step.Ended(outputs).ToRecord());
+        await _runs.AddAsync(run, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>What the step's agent says about its own life (started, completed, failed) is about the step of the workflow.</summary>
+    private sealed class StepTelemetry(IAgentTelemetryEmitter inner, ExecutionCorrelationContext step) : IAgentTelemetryEmitter
+    {
+        public ValueTask EmitAsync<TEvent>(ExecutionCorrelationContext correlation, TEvent payload, CancellationToken cancellationToken = default)
+            where TEvent : class, IAgentTelemetryEvent => inner.EmitAsync(step, payload, cancellationToken);
     }
 
     private static ExecutionCorrelationContext BuildAgentCorrelationContext(NodeConfig config, WorkflowRunServices services)
@@ -399,7 +491,9 @@ public sealed partial class AiNode : BaseAINode, IWorkflowNodeReconfigurable
 
         var runtimePort = new WorkflowAgentLlmProxy(config, services);
 
-        List<ImageAttachment> images = await ImageAttachmentResolver.ResolveAsync(config.Resolve("images"), ct).ConfigureAwait(false);
+        FilesForModel attached = await ImageAttachmentResolver.ResolveAsync(config.Resolve("images"), ct).ConfigureAwait(false);
+        List<ImageAttachment> images = [.. attached.Images];
+        prompt = ModelFiles.WithFiles(prompt, attached);
 
         // ── Context services (workflow-specific delegates) ────────────────────
         var contextServices = new AgentRunServices

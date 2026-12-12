@@ -24,9 +24,11 @@ public sealed class WorkflowRunServices : IAgentRunServices
         ILogger? logger = null,
         string? executionId = null,
         string? streamId = null,
-        int? callNumber = null
+        int? callNumber = null,
+        Agentivity.Infrastructure.Execution.Runs.RunContext? run = null
     )
     {
+        Run = run;
         RunId = runId;
         CheckpointAsync = checkpointAsync ?? throw new ArgumentNullException(nameof(checkpointAsync));
         PublishStatus = publishStatus ?? throw new ArgumentNullException(nameof(publishStatus));
@@ -48,6 +50,13 @@ public sealed class WorkflowRunServices : IAgentRunServices
     /// without it, the frontend's StreamId-keyed event subscription never sees the request.
     /// </summary>
     public string? ExecutionId { get; }
+
+    /// <summary>
+    /// The run of the workflow itself, as its execution knows it: what a step calls (an agent, a team, another workflow of the
+    /// library) runs under it, in the same execution, so a question asked down there is a question of that execution, seen and
+    /// answered where the person talks to it. Null outside a workflow engine (tests).
+    /// </summary>
+    public Agentivity.Infrastructure.Execution.Runs.RunContext? Run { get; }
 
     /// <summary>The execution's SSE channel identifier. See <see cref="ExecutionId"/>.</summary>
     public string? StreamId { get; }
@@ -116,5 +125,9 @@ public sealed class WorkflowRunServices : IAgentRunServices
     /// A no-op <see cref="WorkflowRunServices"/> instance for use in tests or contexts
     /// where no runtime services are available.
     /// </summary>
+    /// <summary>The same services, for what runs in <paramref name="run"/> (the agent of a step, in its own run).</summary>
+    public WorkflowRunServices InRun(Agentivity.Infrastructure.Execution.Runs.RunContext run) =>
+        new(RunId, CheckpointAsync, PublishStatus, UpdateTrace, TelemetryEmitter, CorrelationContext, Logger, ExecutionId, StreamId, CallNumber, run);
+
     public static readonly WorkflowRunServices Null = new(runId: Guid.Empty, checkpointAsync: _ => ValueTask.CompletedTask, publishStatus: _ => { }, updateTrace: _ => { });
 }

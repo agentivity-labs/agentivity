@@ -16,8 +16,12 @@ namespace Agentivity.Infrastructure.Storage.Workspace;
 /// done now. The domains of the instance itself (its people, its settings, its journal) are not, nor what it shares among the
 /// spaces (the credentials, the configurations: see <see cref="Identity.SpaceAvailability"/>).
 /// </param>
-public sealed record WorkspaceDomainTypes(IReadOnlyList<string> ObjectTypes, Func<string, JsonElement, string?>? TypeOf = null, bool SpaceScoped = false)
+/// <param name="Domain">The domain it is kept in, when that is not named after its place: several places can share one, and its folders.</param>
+public sealed record WorkspaceDomainTypes(IReadOnlyList<string> ObjectTypes, Func<string, JsonElement, string?>? TypeOf = null, bool SpaceScoped = false, string? Domain = null)
 {
+    /// <summary>The domain of what people build: agents, teams and workflows, in one tree of folders.</summary>
+    public const string Library = "library";
+
     public string? TypeOfKept(string objectId, JsonElement content)
     {
         if (TypeOf?.Invoke(objectId, content) is { Length: > 0 } told && ObjectTypes.Contains(told, StringComparer.OrdinalIgnoreCase))

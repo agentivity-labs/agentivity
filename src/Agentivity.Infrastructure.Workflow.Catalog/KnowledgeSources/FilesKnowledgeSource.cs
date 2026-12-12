@@ -12,8 +12,8 @@ namespace Agentivity.Infrastructure.Workflow.Catalog.KnowledgeSources;
 
 /// <summary>
 /// Files on the server: one file, or the files of a folder (plain text, Markdown, HTML, JSON). The person's own files only — never
-/// those of the installation (its data, its connections, its settings). For an installation of one's own (community): in the
-/// hosted edition, nobody but the platform has files on the server.
+/// those of the installation (its data, its connections, its settings). For an installation of one's own: where nobody but the
+/// platform has files on the server, it is left out.
 /// </summary>
 public sealed partial class FilesKnowledgeSource : KnowledgeSourceType
 {

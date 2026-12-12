@@ -21,8 +21,7 @@ public interface IAssistantModelProvider
 }
 
 /// <summary>
-/// Chooses the model connection. A connection named in the assistant's own settings (Assistant.CredentialsId, not the older
-/// AIAssistant one) is used as it is: a person who chose one (a
+/// Chooses the model connection. A connection named in the assistant's settings (Assistant.CredentialsId) is used as it is: a person who chose one (a
 /// local model needs no key) gets that one. When none is named, it is the first model connection of the list that holds a
 /// key. Changing the setting changes the model; nothing else is needed.
 /// </summary>

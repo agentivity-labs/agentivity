@@ -66,7 +66,7 @@ public sealed class DataTableRowStore
             gate.Release();
         }
 
-        return new LiveDataTable(_tables, schema);
+        return new LiveDataTable(_tables, schema, entity.Value.Name);
     }
 
     /// <summary>

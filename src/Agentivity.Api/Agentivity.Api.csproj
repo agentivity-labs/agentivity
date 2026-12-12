@@ -7,6 +7,11 @@
     <EnableNETAnalyzers>False</EnableNETAnalyzers>
     <RunAnalyzersDuringLiveAnalysis>False</RunAnalyzersDuringLiveAnalysis>
     <RunAnalyzersDuringBuild>False</RunAnalyzersDuringBuild>
+    <!--
+      The API serves no static web asset (what it serves, it serves from its own folders, see AgentivityHost): without this, the
+      .NET 11 SDK fails a Debug build on the Blazor hot-reload module it adds ("scoped css bundles do not have matching endpoints").
+    -->
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Agentivity.Host\Agentivity.Host.csproj" />

@@ -33,6 +33,12 @@ public interface ITeamEngine : IExecutionUnit<TeamConfig, AgenticTeamResult>
 
     ValueTask PauseAsync(string runId, CancellationToken cancellationToken = default);
     ValueTask ResumeAsync(string runId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Asks the team run, going on, to pause durably: its graph starts no turn, lets those in progress finish, and the run ends
+    /// paused, where it stands saved; it is taken up again from there like any wait. Nothing to do for a run not going on.
+    /// </summary>
+    ValueTask SuspendAsync(string runId) => ValueTask.CompletedTask;
     ValueTask CancelAsync(string runId, CancellationToken cancellationToken = default);
     ValueTask<OrchestratorValidationResult> ValidateAsync(TeamEntity team, CancellationToken cancellationToken = default);
 }

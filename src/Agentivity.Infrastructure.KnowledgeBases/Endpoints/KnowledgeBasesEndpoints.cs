@@ -1,4 +1,5 @@
 using Agentivity.Infrastructure.Http;
+using Agentivity.Infrastructure.Identity;
 using Agentivity.Infrastructure.KnowledgeBases.Domain;
 using Agentivity.Infrastructure.KnowledgeBases.Engine;
 using Agentivity.Infrastructure.Repository.Entities;
@@ -35,14 +36,23 @@ public static class KnowledgeBasesEndpoints
         v1.MapVersionsOf(Prefix, KnowledgeBaseEntity.ObjectType, "Knowledge Base");
 
         v1.MapGet($"{Prefix}", async ([FromQuery] string? folderId, [FromServices] IEntityRepository<KnowledgeBaseEntity> repo, CancellationToken ct) => Results.Ok(await repo.ListAsync(folderId, ct).ConfigureAwait(false)))
-            .WithSummary("List the Knowledge Bases");
+            .WithSummary("List the Knowledge Bases")
+            .WithName("ListKnowledgeBases")
+            .WithTags("Knowledge Bases")
+            .WithExamples(response: """[{"sourceType":"api","settings":{"url":"https://intranet.example.com/policies.json"},"sync":{"mode":"manual","expiryHours":24},"id":"9d8e7f60-1a2b-4c3d-8e9f-0a1b2c3d4e5f","name":"Policies","role":null,"tags":[],"createdAt":"2026-11-23T10:49:45.83+00:00","updatedAt":"2026-11-23T10:49:45.83+00:00"}]""")
+            .ForApps(AppAccess.Assets);
 
         v1.MapGet(
                 $"{Prefix}/{{id}}",
                 async (string id, [FromServices] IEntityRepository<KnowledgeBaseEntity> repo, CancellationToken ct) =>
                     await FindAsync(repo, id, ct).ConfigureAwait(false) is { } found ? Results.Ok(found) : NotFound(id)
             )
-            .WithSummary("Get a Knowledge Base");
+            .WithSummary("Get a Knowledge Base")
+            .WithName("GetKnowledgeBase")
+            .WithTags("Knowledge Bases")
+            .WithExamples(response: """{"sourceType":"api","settings":{"url":"https://intranet.example.com/policies.json"},"sync":{"mode":"manual","expiryHours":24},"id":"9d8e7f60-1a2b-4c3d-8e9f-0a1b2c3d4e5f","name":"Policies","role":null,"tags":[],"createdAt":"2026-11-23T10:49:45.83+00:00","updatedAt":"2026-11-23T10:49:45.83+00:00"}""")
+            .Fails(404, "knowledge_base_not_found", "There is no Knowledge Base with this id in the space.")
+            .ForApps(AppAccess.Assets);
 
         v1.MapPut(
                 $"{Prefix}/{{id}}",
@@ -83,14 +93,24 @@ public static class KnowledgeBasesEndpoints
                     return Results.Ok(new { documents = counts.Documents, passages = counts.Passages, state });
                 }
             )
-            .WithSummary("What a Knowledge Base holds, and how its last synchronisation went");
+            .WithSummary("What a Knowledge Base holds, and how its last synchronisation went")
+            .WithName("GetKnowledgeBaseStatus")
+            .WithTags("Knowledge Bases")
+            .WithExamples(response: """{"documents":12,"passages":348,"state":{"status":"synced","startedAt":"2026-11-23T09:12:01+00:00","finishedAt":"2026-11-23T09:12:04+00:00","documents":12,"passages":348,"errors":[],"changeStamp":null}}""")
+            .Fails(404, "knowledge_base_not_found", "There is no Knowledge Base with this id in the space.")
+            .ForApps(AppAccess.Assets);
 
         v1.MapGet(
                 $"{Prefix}/{{id}}/documents",
                 async (string id, [FromServices] IEntityRepository<KnowledgeBaseEntity> repo, [FromServices] KnowledgeBaseEngine engine, CancellationToken ct) =>
                     await FindAsync(repo, id, ct).ConfigureAwait(false) is { } found ? Results.Ok(await engine.DocumentsAsync(found, ct).ConfigureAwait(false)) : NotFound(id)
             )
-            .WithSummary("The documents a Knowledge Base holds, with how many passages each gave");
+            .WithSummary("The documents a Knowledge Base holds, with how many passages each gave")
+            .WithName("ListKnowledgeBaseDocuments")
+            .WithTags("Knowledge Bases")
+            .WithExamples(response: """[{"key":"leave-policy.pdf","title":"Leave policy","source":"leave-policy.pdf","syncedAt":"2026-11-23T09:12:03+00:00","passages":31}]""")
+            .Fails(404, "knowledge_base_not_found", "There is no Knowledge Base with this id in the space.")
+            .ForApps(AppAccess.Assets);
 
         v1.MapPost(
                 $"{Prefix}/{{id}}/sync",
@@ -100,7 +120,7 @@ public static class KnowledgeBasesEndpoints
                         return NotFound(id);
                     // Reading a source can take minutes: it goes on after the answer; the status says where it stands.
                     var logger = loggers.CreateLogger("KnowledgeBases");
-                    _ = Task.Run(async () =>
+                    _ = Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Run("knowledge_base.sync", async () =>
                     {
                         try
                         {
@@ -114,7 +134,12 @@ public static class KnowledgeBasesEndpoints
                     return Results.Accepted($"/api/v1{Prefix}/{id}/status", new { id, status = KnowledgeBaseStatus.Syncing });
                 }
             )
-            .WithSummary("Synchronise a Knowledge Base with its source (in the background)");
+            .WithSummary("Synchronise a Knowledge Base with its source (in the background)")
+            .WithName("SyncKnowledgeBase")
+            .WithTags("Knowledge Bases")
+            .WithExamples(response: """{"id":"9d8e7f60-1a2b-4c3d-8e9f-0a1b2c3d4e5f","status":"syncing"}""", status: 202)
+            .Fails(404, "knowledge_base_not_found", "There is no Knowledge Base with this id in the space.")
+            .ForApps(AppAccess.Assets);
 
         v1.MapPost(
                 $"{Prefix}/{{id}}/empty",
@@ -147,7 +172,14 @@ public static class KnowledgeBasesEndpoints
                     }
                 }
             )
-            .WithSummary("Search a Knowledge Base: the passages closest to a question");
+            .WithSummary("Search a Knowledge Base: the passages closest to a question")
+            .WithName("SearchKnowledgeBase")
+            .WithTags("Knowledge Bases")
+            .WithExamples(request: """{"question":"How many days of leave after five years?","limit":3}""", response: """{"results":[{"text":"After five years, an employee has 27 days of leave a year.","title":"Leave policy","source":"leave-policy.pdf","score":0.8731,"metadata":{"page":3}}]}""")
+            .Fails(400, "question_required", "The question is empty.")
+            .Fails(404, "knowledge_base_not_found", "There is no Knowledge Base with this id in the space.")
+            .Fails(409, "knowledge_base_unavailable", "The Knowledge Base cannot be searched now (not synchronised, or its embeddings are not set).")
+            .ForApps(AppAccess.Assets);
 
         return endpoints;
     }

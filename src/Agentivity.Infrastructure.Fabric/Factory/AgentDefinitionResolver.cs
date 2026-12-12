@@ -27,7 +27,6 @@ namespace Agentivity.Infrastructure.Fabric;
 public sealed class AgentDefinitionResolver(AgentEntity agentDefinition, AgentHost agentHost, IRunEventBus? eventBus = null, IAgentTelemetryEmitter? telemetryEmitter = null, Agentivity.Infrastructure.Repository.IRepository<RunContext, RunRecord>? runRepository = null, string? registryRunId = null) : IAgentDefinitionResolver
 {
     private const string AiNodeType = "ai.node";
-    private const string DefaultModeId = "conversational";
 
     // ── Sync bridging helpers over the async IRepository surface ────────────
     // FindAsync's cache-hit path is synchronous under the hood (ConcurrentDictionary
@@ -59,11 +58,14 @@ public sealed class AgentDefinitionResolver(AgentEntity agentDefinition, AgentHo
         var (llmProvider, llmBinding) = llmResolved.Value;
 
         // ── Mode runtime ──────────────────────────────────────────────────────
-        var modeId = ReadString(aiNodeParams, "agent_mode") ?? DefaultModeId;
+        // No mode chosen: the step's own default, the first mode of the engine (Tools), as the editor, the Assistant's check and
+        // the docs say. A fallback of its own here ("conversational") ran every agent saved without a mode with 0 tools.
+        var defaultModeId = agentHost.ModeRuntimes.First().ModeId;
+        var modeId = ReadString(aiNodeParams, "agent_mode") ?? defaultModeId;
         if (!agentHost.TryGetModeRuntime(modeId, out var modeRuntime) || modeRuntime is null)
         {
-            if (!agentHost.TryGetModeRuntime(DefaultModeId, out modeRuntime) || modeRuntime is null)
-                throw new InvalidOperationException($"No '{modeId}' (or fallback '{DefaultModeId}') mode runtime is registered.");
+            if (!agentHost.TryGetModeRuntime(defaultModeId, out modeRuntime) || modeRuntime is null)
+                throw new InvalidOperationException($"No '{modeId}' (or fallback '{defaultModeId}') mode runtime is registered.");
         }
 
         // ── Runtime parameters ────────────────────────────────────────────────
@@ -96,7 +98,7 @@ public sealed class AgentDefinitionResolver(AgentEntity agentDefinition, AgentHo
     )
     {
         // ── Runtime port ──────────────────────────────────────────────────────
-        var toolPort = aiNodeId is not null ? StandaloneAgentToolProxy.TryCreate(agentDefinition, aiNodeId, context.ToolState) : null;
+        var toolPort = aiNodeId is not null ? StandaloneAgentToolProxy.TryCreate(agentDefinition, aiNodeId, context.ToolState, context) : null;
 
         var runId = Guid.TryParse(context.RunId, out var rid) ? rid : Guid.NewGuid();
         var stepId = context.EntityId;
@@ -149,10 +151,26 @@ public sealed class AgentDefinitionResolver(AgentEntity agentDefinition, AgentHo
         var persistSession = ReadBool(aiNodeParams, "persist_session") ?? true;
         var systemPrompt = ReadString(aiNodeParams, "system_prompt") ?? string.Empty;
         var runtimeArguments = new Dictionary<string, global::Agentivity.Domain.Arguments.ArgumentDefinition>(StringComparer.OrdinalIgnoreCase);
-        var images = ReadImages(args);
+        // The files of the message (args["files"]: the photos of a conversation, the files given to a member of a team): numbered and
+        // named in the prompt, the images shown with it — beside the images given as they are (args["images"]).
+        var files = await Agentivity.Infrastructure.Storage.Files.ModelFiles.PrepareAsync(Agentivity.Infrastructure.Storage.Files.ModelFiles.Of(args.TryGetValue("files", out var given) ? given : null), ct).ConfigureAwait(false);
+        var inline = ReadImages(args);
+        IReadOnlyList<Agentivity.Infrastructure.Core.Llm.ImageAttachment>? images = inline is null && files.Images.Count == 0 ? null : [.. inline ?? [], .. files.Images];
+        resolvedPrompt = Agentivity.Infrastructure.Storage.Files.ModelFiles.WithFiles(resolvedPrompt, files);
+        // The values given with their types (args["values"]: a photo given in answer, a number): each named with its type, an image
+        // shown, numbered after the files.
+        if (args.TryGetValue("values", out var typed) && typed is Agentivity.Domain.Arguments.TypedValues { Count: > 0 } values)
+        {
+            var valuesForModel = await Agentivity.Infrastructure.Storage.Files.ModelValues.PrepareAsync(values, ct, firstNumber: ModelFilesCount(args) + 1).ConfigureAwait(false);
+            images = valuesForModel.Images.Count == 0 ? images : [.. images ?? [], .. valuesForModel.Images];
+            resolvedPrompt = Agentivity.Infrastructure.Storage.Files.ModelFiles.WithFiles(resolvedPrompt, valuesForModel);
+        }
 
         return new ResolvedAgentDefinition(modeRuntime, runtimeArguments, runtimeParameters, resolvedPolicies, resolvedGuardrails, resolvedPrompt, systemPrompt, persistSession, runtimePort, contextServices, images, ResponseSchemaOf(aiNodeParams));
     }
+
+    // How many files the message gives (args["files"]): the values are numbered after them.
+    private static int ModelFilesCount(IReadOnlyDictionary<string, object?> args) => args.TryGetValue("files", out var files) ? Agentivity.Infrastructure.Storage.Files.ModelFiles.Of(files).Count : 0;
 
     /// <summary>
     /// Reads a per-turn image list from <c>args["images"]</c>. Populated by

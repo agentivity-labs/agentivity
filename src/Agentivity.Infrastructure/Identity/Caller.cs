@@ -11,14 +11,20 @@ public enum CallerKind
     /// <summary>A person signed in.</summary>
     User,
 
-    /// <summary>A program, with a key a person made: <see cref="Caller.Id"/> is that person, and the key never gives more than they have.</summary>
+    /// <summary>
+    /// An API key: an access of its own, never a person (<see cref="Caller.Id"/> is the key). It does what its permissions say, in its
+    /// space, on the Solutions it opens.
+    /// </summary>
     ApiKey,
 
     /// <summary>
-    /// The visitor of a web page, with the publishable key the page carries: <see cref="Caller.Id"/> is the key. It reaches only the
-    /// element the key was made for, and the executions it started.
+    /// A user of an App the instance declared, known to the App and not to the instance (its own accounts): <see cref="Caller.Id"/>
+    /// is <c>app:&lt;app id&gt;:&lt;their id in the App&gt;</c>. The server of the App vouches for them with a short token.
     /// </summary>
-    PublishableKey,
+    AppUser,
+
+    /// <summary>Someone let in to help: it reads everything, in every space, and writes nothing.</summary>
+    Support,
 }
 
 /// <summary>
@@ -35,6 +41,17 @@ public sealed record Caller(string Id, CallerKind Kind, string Name)
     public static Caller LocalOwner { get; } = new(LocalOwnerId, CallerKind.LocalOwner, "Owner");
 
     private const string KindClaim = "agentivity:caller-kind";
+
+    /// <summary>
+    /// Whether <paramref name="other"/> is the same one: the same person, the same key, the same user of the same key.
+    /// </summary>
+    public bool IsSameAs(Caller other) => Family == other.Family && string.Equals(Id, other.Id, StringComparison.Ordinal);
+
+    // The people of the instance, the users of keys, the keys: never one taken for another, whatever their ids.
+    private int Family => Kind switch { CallerKind.AppUser => 2, CallerKind.ApiKey => 3, _ => 0 };
+
+    /// <summary>The id of a user of an App, as <see cref="Id"/> keeps it.</summary>
+    public static string AppUserId(string appId, string userId) => $"app:{appId}:{userId}";
 
     /// <summary>The caller as the authentication of a request carries it.</summary>
     public ClaimsPrincipal ToPrincipal(string scheme) =>

@@ -7,10 +7,9 @@
     <RootNamespace>Agentivity.Infrastructure.Agentic.AgentEngineV1</RootNamespace>
     <EnableNETAnalyzers>False</EnableNETAnalyzers>
     <RunAnalyzersDuringLiveAnalysis>False</RunAnalyzersDuringLiveAnalysis>
-    <!-- The Enterprise Plan-and-Execute runtime only exists in editions that ship it: the community image builds with IncludeEnterprise=false. -->
-    <IncludeEnterprise Condition="'$(IncludeEnterprise)' == ''">true</IncludeEnterprise>
-    <!-- Same for the Plan-and-Execute mode: the community image builds with IncludePlanExecute=false (and no Enterprise runtime). -->
-    <IncludePlanExecute Condition="'$(IncludePlanExecute)' == ''">true</IncludePlanExecute>
+    <!-- Plan-and-Execute is out of the product (2026-10-26): its projects stay on disk, out of the solution and the editions. Built only when asked (IncludeEnterprise=true, IncludePlanExecute=true). -->
+    <IncludeEnterprise Condition="'$(IncludeEnterprise)' == ''">false</IncludeEnterprise>
+    <IncludePlanExecute Condition="'$(IncludePlanExecute)' == ''">false</IncludePlanExecute>
     <DefineConstants Condition="'$(IncludePlanExecute)' == 'true'">$(DefineConstants);INCLUDE_PLAN_EXECUTE</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(IncludeEnterprise)' != 'true'">

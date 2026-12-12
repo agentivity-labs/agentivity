@@ -1,3 +1,4 @@
+using Agentivity.Infrastructure.Storage.Files;
 using Agentivity.Domain.Workflow;
 using Agentivity.Infrastructure.Arguments;
 using Agentivity.Infrastructure.Core.Llm;
@@ -68,7 +69,7 @@ public sealed class LlmPromptNode : BaseAINode
         DefineInput(
             "images",
             ArgumentType.ImageRef,
-            "Optional image to analyze — only used by vision-capable models (GPT-4o, Claude, Gemini). Ignored by text-only models.",
+            "Files given to the model with the prompt: one or several, images (a photo, shown to a model that sees images) or documents (a PDF, a Word file, given by their text). Each is numbered and named, with its id, so the answer can say which is which.",
             ui: new ArgumentUiMetadata
             {
                 Tab = "General",
@@ -112,8 +113,8 @@ public sealed class LlmPromptNode : BaseAINode
         DefineInput(
             "max_tokens",
             ArgumentType.Number,
-            "Max response tokens",
-            2000,
+            "Max response tokens (leave empty to let the model decide)",
+            null,
             ui: new ArgumentUiMetadata
             {
                 Tab = "Advanced",
@@ -140,7 +141,7 @@ public sealed class LlmPromptNode : BaseAINode
         string systemPrompt = args.GetText("system_prompt") ?? "";
         string prompt = args.RequireText("prompt");
         double temperature = args.GetDouble("temperature") ?? 0.7;
-        int maxTokens = args.GetInt("max_tokens") ?? 8000;
+        int? maxTokens = args.GetInt("max_tokens");
         string responseSchema = args.GetText("response_schema") ?? "";
 
         services.PublishStatus("Executing LLM prompt...");
@@ -160,10 +161,12 @@ public sealed class LlmPromptNode : BaseAINode
             }
         }
 
-        List<ImageAttachment> images = await ImageAttachmentResolver.ResolveAsync(config.Resolve("images"), cancellationToken).ConfigureAwait(false);
-        if (images.Count > 0)
+        FilesForModel attached = await ImageAttachmentResolver.ResolveAsync(config.Resolve("images"), cancellationToken).ConfigureAwait(false);
+        List<ImageAttachment> images = [.. attached.Images];
+        if (attached.Text is not null)
         {
-            services.PublishStatus("Reading attached image...");
+            services.PublishStatus(images.Count == 1 ? "Reading the attached file..." : "Reading the attached files...");
+            prompt = ModelFiles.WithFiles(prompt, attached);
         }
 
         var messages = new List<LlmChatMessage>();

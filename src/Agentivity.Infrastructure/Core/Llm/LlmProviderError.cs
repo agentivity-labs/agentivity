@@ -27,6 +27,15 @@ public static class LlmProviderError
     /// <summary>The provider is overloaded or down.</summary>
     public const string Unavailable = "llm_unavailable";
 
+    /// <summary>
+    /// The credit offered by Agentivity (a credit code) refused the call: run out, withdrawn, expired, or a model it does not cover.
+    /// Its relay says why in words meant for the person, kept as they are.
+    /// </summary>
+    public const string Credit = "llm_credit";
+
+    /// <summary>The mark the relay of the credits offered by Agentivity puts on its refusals.</summary>
+    public const string CreditMarker = "agentivity_credit";
+
     private static readonly Regex BillingText = new(
         @"credit balance|insufficient[_ ]quota|insufficient[_ ]funds|out of credits?|billing|payment required|exceeded your current quota|spend(ing)? limit|usage limit.*(reached|exceeded)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
@@ -46,12 +55,15 @@ public static class LlmProviderError
     /// <param name="provider">Display name of the provider ("Anthropic", "Gemini", …).</param>
     /// <param name="status">The HTTP status the provider answered.</param>
     /// <param name="providerMessage">The provider's own error message, already extracted from its response.</param>
-    public static string Describe(string provider, HttpStatusCode status, string providerMessage)
+    /// <param name="responseBody">The whole answer, where a provider says more than its message.</param>
+    public static string Describe(string provider, HttpStatusCode status, string providerMessage, string? responseBody = null)
     {
         var plain = $"{provider} API error ({status}): {providerMessage}";
-        var code = Classify(status, providerMessage);
+        var code = Classify(status, providerMessage, responseBody);
         if (code is null)
             return plain;
+        if (code == Credit)
+            return $"[{code}] {providerMessage}";
 
         var explanation = code switch
         {
@@ -64,10 +76,18 @@ public static class LlmProviderError
     }
 
     /// <summary>The code for a refusal, or null when it is none of the known kinds.</summary>
-    public static string? Classify(HttpStatusCode status, string providerMessage)
+    public static string? Classify(HttpStatusCode status, string providerMessage, string? responseBody = null)
     {
         var code = (int)status;
         var text = providerMessage ?? string.Empty;
+        // OpenRouter says why in metadata.limit_source. Its in-flight budget is a 402 that clears by waiting; a spent key limit can be a 403.
+        var body = responseBody ?? string.Empty;
+        if (body.Contains(CreditMarker, StringComparison.Ordinal))
+            return Credit;
+        if (body.Contains("openrouter_in_flight_budget", StringComparison.Ordinal))
+            return RateLimited;
+        if (body.Contains("openrouter_key_limit", StringComparison.Ordinal) || body.Contains("openrouter_credits", StringComparison.Ordinal))
+            return Billing;
         if (code == 402 || SafeMatch(BillingText, text))
             return Billing;
         if (code is 401 or 403 || SafeMatch(AuthText, text))

@@ -12,4 +12,7 @@ public sealed record CredentialsFieldRequirement
     public string? Placeholder { get; init; }
     public string? HelpText { get; init; }
     public string? DefaultValue { get; init; }
+
+    /// <summary>Filled by the server, never typed (the tokens of a connection made by signing in): a form does not show it.</summary>
+    public bool SetByServer { get; init; }
 }

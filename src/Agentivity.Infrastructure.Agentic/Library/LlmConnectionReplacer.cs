@@ -62,14 +62,18 @@ public sealed class LlmConnectionReplacer(IEntityRepository<AgentEntity> agents,
     private const string ModelNodePrefix = "ai.llm.model.";
 
     // Providers whose model nodes share the same inputs, so one can be turned into another. (AWS Bedrock has its own set: left alone.)
-    private static readonly string[] ConvertibleProviders = ["anthropic", "openai", "gemini", "xai", "deepseek"];
+    private static readonly string[] ConvertibleProviders = ["anthropic", "openai", "gemini", "xai", "deepseek", "openrouter"];
+
+    private static bool Usable(CredentialModel c) => ConvertibleProviders.Contains(c.TemplateId, StringComparer.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.GetField("api_key"));
+
+    /// <summary>The model connections that hold a key, in the order of the list: those one can choose, the first being the one used when none is named.</summary>
+    public async Task<IReadOnlyList<LlmReplacementCredential>> ListUsableAsync(CancellationToken cancellationToken = default) =>
+        [.. (await credentials.GetAllAsync(cancellationToken).ConfigureAwait(false)).Where(Usable).Select(c => new LlmReplacementCredential(c.Id, c.Name, c.TemplateId.ToLowerInvariant()))];
 
     /// <summary>The credential used when none is named: the first model connection of the list that holds a key.</summary>
     public async Task<LlmReplacementCredential> ResolveCredentialAsync(string? credentialId, CancellationToken cancellationToken = default)
     {
         var all = await credentials.GetAllAsync(cancellationToken).ConfigureAwait(false);
-
-        static bool Usable(CredentialModel c) => ConvertibleProviders.Contains(c.TemplateId, StringComparer.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.GetField("api_key"));
 
         if (!string.IsNullOrWhiteSpace(credentialId))
         {

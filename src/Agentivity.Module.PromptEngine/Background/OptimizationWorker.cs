@@ -28,7 +28,8 @@ public sealed class OptimizationWorker : BackgroundService
             {
                 try
                 {
-                    await ProcessRunAsync(runId, stoppingToken).ConfigureAwait(false);
+                    using (Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Busy("prompt.optimization"))
+                        await ProcessRunAsync(runId, stoppingToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {

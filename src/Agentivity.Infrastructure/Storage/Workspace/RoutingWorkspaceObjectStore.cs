@@ -11,9 +11,12 @@ namespace Agentivity.Infrastructure.Storage.Workspace;
 public sealed class RoutingWorkspaceObjectStore : IWorkspaceObjectStore
 {
     private readonly IReadOnlyDictionary<string, IWorkspaceObjectStore> _byObjectType;
+    private readonly WorkspaceChanges? _changes;
 
-    public RoutingWorkspaceObjectStore(IEnumerable<IWorkspaceStoreContribution> contributions)
+    /// <param name="changes">Where what changes in a library is said, so the open pages show it at once (every save goes through here).</param>
+    public RoutingWorkspaceObjectStore(IEnumerable<IWorkspaceStoreContribution> contributions, WorkspaceChanges? changes = null)
     {
+        _changes = changes;
         var map = new Dictionary<string, IWorkspaceObjectStore>(StringComparer.OrdinalIgnoreCase);
         foreach (var contribution in contributions)
         {
@@ -44,14 +47,56 @@ public sealed class RoutingWorkspaceObjectStore : IWorkspaceObjectStore
         // do not see (a step that runs an agent of HR, a Data Table of Finance…).
         if (Identity.SpaceScope.IsLimited && await NotSeenNamedByAsync(envelope, cancellationToken).ConfigureAwait(false) is { } hidden)
             return StorageResult.Fail($"This names something you cannot see ({hidden}): one links only what is in a space one is in.");
-        return await Resolve(envelope.ObjectType).SaveAsync(envelope, cancellationToken).ConfigureAwait(false);
+        var saved = await Resolve(envelope.ObjectType).SaveAsync(envelope, cancellationToken).ConfigureAwait(false);
+        if (saved.Success)
+            await SayAsync(WorkspaceChange.Saved, envelope.ObjectType, envelope.ObjectId, cancellationToken).ConfigureAwait(false);
+        return saved;
     }
 
-    public ValueTask<StorageResult> MoveToSpaceAsync(string objectType, string objectId, string spaceId, CancellationToken cancellationToken = default) => Resolve(objectType).MoveToSpaceAsync(objectType, objectId, spaceId, cancellationToken);
+    public async ValueTask<StorageResult> MoveToSpaceAsync(string objectType, string objectId, string spaceId, CancellationToken cancellationToken = default)
+    {
+        var from = Told(objectType) is null ? null : await SpaceOfAsync(objectType, objectId, cancellationToken).ConfigureAwait(false);
+        var moved = await Resolve(objectType).MoveToSpaceAsync(objectType, objectId, spaceId, cancellationToken).ConfigureAwait(false);
+        if (moved.Success && Told(objectType) is { } name)
+            _changes!.Publish(new WorkspaceChange(WorkspaceChange.Moved, name, objectId, from, spaceId));
+        return moved;
+    }
+
+    // -- What is said to the open pages --------------------------------------------------------
+
+    // The name of the library of objectType, when there is someone to tell and a page lists it.
+    private string? Told(string objectType) => _changes is null ? null : WorkspaceChanges.ListedAs(objectType);
+
+    // The space an object is in now, whoever asks; null when it is in none (or no longer is).
+    private async ValueTask<string?> SpaceOfAsync(string objectType, string objectId, CancellationToken cancellationToken)
+    {
+        using (Identity.SpaceScope.Unlimited())
+        {
+            var found = await Resolve(objectType).GetAsync(objectType, objectId, cancellationToken).ConfigureAwait(false);
+            return found.Success ? found.Value?.Metadata.SpaceId : null;
+        }
+    }
+
+    private async ValueTask SayAsync(string kind, string objectType, string objectId, CancellationToken cancellationToken)
+    {
+        if (Told(objectType) is { } name)
+            _changes!.Publish(new WorkspaceChange(kind, name, objectId, await SpaceOfAsync(objectType, objectId, cancellationToken).ConfigureAwait(false)));
+    }
+
+    // The folders of a library: said to everyone who lists it (a folder says nothing of what it holds), who reads them again.
+    private T SayFolders<T>(string objectType, bool done, T result)
+    {
+        if (done && Told(objectType) is { } name)
+            _changes!.Publish(new WorkspaceChange(WorkspaceChange.Folders, name));
+        return result;
+    }
+
+    private StorageResult SayFolders(string objectType, StorageResult done) => SayFolders(objectType, done.Success, done);
 
     public ValueTask<IReadOnlyList<WorkspaceSpaceFolder>> TopFoldersAsync(string objectType, CancellationToken cancellationToken = default) => Resolve(objectType).TopFoldersAsync(objectType, cancellationToken);
 
-    public ValueTask<StorageResult> MoveFolderToSpaceAsync(string objectType, string folderId, string spaceId, CancellationToken cancellationToken = default) => Resolve(objectType).MoveFolderToSpaceAsync(objectType, folderId, spaceId, cancellationToken);
+    public async ValueTask<StorageResult> MoveFolderToSpaceAsync(string objectType, string folderId, string spaceId, CancellationToken cancellationToken = default) =>
+        SayFolders(objectType, await Resolve(objectType).MoveFolderToSpaceAsync(objectType, folderId, spaceId, cancellationToken).ConfigureAwait(false));
 
     public bool Keeps(string objectType) => _byObjectType.ContainsKey(objectType);
 
@@ -117,7 +162,14 @@ public sealed class RoutingWorkspaceObjectStore : IWorkspaceObjectStore
         }
     }
 
-    public ValueTask<StorageResult> DeleteAsync(string objectType, string objectId, CancellationToken cancellationToken = default) => Resolve(objectType).DeleteAsync(objectType, objectId, cancellationToken);
+    public async ValueTask<StorageResult> DeleteAsync(string objectType, string objectId, CancellationToken cancellationToken = default)
+    {
+        var space = Told(objectType) is null ? null : await SpaceOfAsync(objectType, objectId, cancellationToken).ConfigureAwait(false);
+        var deleted = await Resolve(objectType).DeleteAsync(objectType, objectId, cancellationToken).ConfigureAwait(false);
+        if (deleted.Success && Told(objectType) is { } name)
+            _changes!.Publish(new WorkspaceChange(WorkspaceChange.Deleted, name, objectId, space));
+        return deleted;
+    }
 
     public ValueTask<bool> ExistsAsync(string objectType, string objectId, CancellationToken cancellationToken = default) => Resolve(objectType).ExistsAsync(objectType, objectId, cancellationToken);
 
@@ -125,15 +177,28 @@ public sealed class RoutingWorkspaceObjectStore : IWorkspaceObjectStore
 
     public ValueTask<IReadOnlyList<WorkspaceFolder>> ListFoldersAsync(string objectType, string? parentFolderId = null, CancellationToken cancellationToken = default) => Resolve(objectType).ListFoldersAsync(objectType, parentFolderId, cancellationToken);
 
-    public ValueTask<StorageResult<WorkspaceFolder>> CreateFolderAsync(string objectType, string name, string? parentFolderId = null, CancellationToken cancellationToken = default) => Resolve(objectType).CreateFolderAsync(objectType, name, parentFolderId, cancellationToken);
+    public async ValueTask<StorageResult<WorkspaceFolder>> CreateFolderAsync(string objectType, string name, string? parentFolderId = null, CancellationToken cancellationToken = default)
+    {
+        var made = await Resolve(objectType).CreateFolderAsync(objectType, name, parentFolderId, cancellationToken).ConfigureAwait(false);
+        return SayFolders(objectType, made.Success, made);
+    }
 
-    public ValueTask<StorageResult> RenameFolderAsync(string objectType, string folderId, string newName, CancellationToken cancellationToken = default) => Resolve(objectType).RenameFolderAsync(objectType, folderId, newName, cancellationToken);
+    public async ValueTask<StorageResult> RenameFolderAsync(string objectType, string folderId, string newName, CancellationToken cancellationToken = default) =>
+        SayFolders(objectType, await Resolve(objectType).RenameFolderAsync(objectType, folderId, newName, cancellationToken).ConfigureAwait(false));
 
-    public ValueTask<StorageResult> DeleteFolderAsync(string objectType, string folderId, CancellationToken cancellationToken = default) => Resolve(objectType).DeleteFolderAsync(objectType, folderId, cancellationToken);
+    public async ValueTask<StorageResult> DeleteFolderAsync(string objectType, string folderId, CancellationToken cancellationToken = default) =>
+        SayFolders(objectType, await Resolve(objectType).DeleteFolderAsync(objectType, folderId, cancellationToken).ConfigureAwait(false));
 
-    public ValueTask<StorageResult> MoveFolderAsync(string objectType, string folderId, string? targetParentFolderId, CancellationToken cancellationToken = default) => Resolve(objectType).MoveFolderAsync(objectType, folderId, targetParentFolderId, cancellationToken);
+    public async ValueTask<StorageResult> MoveFolderAsync(string objectType, string folderId, string? targetParentFolderId, CancellationToken cancellationToken = default) =>
+        SayFolders(objectType, await Resolve(objectType).MoveFolderAsync(objectType, folderId, targetParentFolderId, cancellationToken).ConfigureAwait(false));
 
-    public ValueTask<StorageResult> MoveObjectAsync(string objectType, string objectId, string? targetFolderId, CancellationToken cancellationToken = default) => Resolve(objectType).MoveObjectAsync(objectType, objectId, targetFolderId, cancellationToken);
+    public async ValueTask<StorageResult> MoveObjectAsync(string objectType, string objectId, string? targetFolderId, CancellationToken cancellationToken = default)
+    {
+        var moved = await Resolve(objectType).MoveObjectAsync(objectType, objectId, targetFolderId, cancellationToken).ConfigureAwait(false);
+        if (moved.Success)
+            await SayAsync(WorkspaceChange.Saved, objectType, objectId, cancellationToken).ConfigureAwait(false);
+        return moved;
+    }
 
     public ValueTask<WorkspaceBrowseResult> BrowseAsync(string objectType, string? folderId = null, CancellationToken cancellationToken = default) => Resolve(objectType).BrowseAsync(objectType, folderId, cancellationToken);
 }

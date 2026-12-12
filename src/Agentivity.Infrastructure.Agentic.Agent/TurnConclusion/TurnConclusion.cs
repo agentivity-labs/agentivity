@@ -32,7 +32,9 @@ public enum TurnConclusionKind
 /// only when it has content (a hand-off that may legitimately carry no text).
 /// </param>
 /// <param name="Notes">Best-effort side information that rides along with any decision; never blocks anything.</param>
-public sealed record TurnConclusionOutcome(TurnConclusionKind Kind, string ToolResult, string? Action = null, string? Target = null, bool AlwaysDeliverDraft = true, IReadOnlyList<string>? Notes = null);
+/// <param name="JobFinished">The turn ends and the job with it (see <see cref="Agentivity.Infrastructure.Execution.Runs.RunContext.JobFinished"/>): a plain conclusion otherwise.</param>
+/// <param name="Activity">What <paramref name="Target"/> is about to do, in a few words for a customer, if the protocol says it.</param>
+public sealed record TurnConclusionOutcome(TurnConclusionKind Kind, string ToolResult, string? Action = null, string? Target = null, bool AlwaysDeliverDraft = true, IReadOnlyList<string>? Notes = null, string? Activity = null, bool JobFinished = false);
 
 /// <summary>
 /// The "what happens next" tool an agent is forced to call once a turn ends in plain text. The engine
@@ -60,7 +62,9 @@ public interface ITurnConclusionTool
 /// <summary>Builds the turn-conclusion tool for agents whose context does not supply its own.</summary>
 public interface ITurnConclusionToolFactory
 {
-    ITurnConclusionTool CreateDefault(bool allowNeedsInput);
+    /// <param name="allowNeedsInput">Whether the agent may wait for a person's answer.</param>
+    /// <param name="offersJobFinished">Whether it is the one who says a job is finished: an agent on its own.</param>
+    ITurnConclusionTool CreateDefault(bool allowNeedsInput, bool offersJobFinished = false);
 }
 
 /// <summary>The built-in factory: a plain "done / needs_input" decision, no orchestration.</summary>
@@ -68,7 +72,7 @@ public sealed class GenericTurnConclusionToolFactory : ITurnConclusionToolFactor
 {
     public static readonly GenericTurnConclusionToolFactory Instance = new();
 
-    public ITurnConclusionTool CreateDefault(bool allowNeedsInput) => new GenericTurnConclusionTool(allowNeedsInput);
+    public ITurnConclusionTool CreateDefault(bool allowNeedsInput, bool offersJobFinished = false) => new GenericTurnConclusionTool(allowNeedsInput);
 }
 
 /// <summary>

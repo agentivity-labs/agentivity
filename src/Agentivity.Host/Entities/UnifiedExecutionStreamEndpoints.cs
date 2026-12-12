@@ -23,6 +23,9 @@ namespace Agentivity.Host.Entities;
 /// </summary>
 internal static class ExecutionStreamEndpoints
 {
+    // What the OpenAPI document says of the streams.
+    private const string StreamAbout = "Server-Sent Events (text/event-stream). Each `message` event carries an AG-UI event as JSON in `data` (`RUN_STARTED`, `STEP_STARTED`, `TEXT_MESSAGE_CONTENT`, `CUSTOM`, `RUN_FINISHED`, `RUN_ERROR`…); `sync_required` says the state changed (read the execution again). Events have an `id`: reconnect with the header Last-Event-ID to get those missed.";
+
     private const string RunsBase = "/api/v1/streams/runs";
     private const string ExecutionsBase = "/api/v1/streams/executions";
 
@@ -50,8 +53,10 @@ internal static class ExecutionStreamEndpoints
                 }
             )
             .WithName("StreamRunEvents")
+            .WithDescription(StreamAbout)
+            .Produces(StatusCodes.Status200OK, typeof(string), "text/event-stream")
             .WithSummary("Unified SSE stream for a specific run (workflow, team, agent) — supports replay via Last-Event-ID")
-            .Publishable(Agentivity.Infrastructure.Identity.PublishableAccess.ItsRun)
+            .ForApps(Agentivity.Infrastructure.Identity.AppAccess.ItsRun)
             .WithTags("Streams");
 
         // GET /api/v1/streams/runs/events
@@ -82,8 +87,10 @@ internal static class ExecutionStreamEndpoints
                 }
             )
             .WithName("StreamChannelEvents")
+            .WithDescription(StreamAbout)
+            .Produces(StatusCodes.Status200OK, typeof(string), "text/event-stream")
             .WithSummary("Primary SSE channel for an execution — full AG-UI content, one channel per execution chain")
-            .Publishable(Agentivity.Infrastructure.Identity.PublishableAccess.ItsStream)
+            .ForApps(Agentivity.Infrastructure.Identity.AppAccess.ItsStream)
             .WithTags("Streams");
 
 
@@ -120,7 +127,8 @@ internal static class ExecutionStreamEndpoints
     private static async Task StreamChannelEventsAsync(HttpContext httpContext, string streamId, IRunEventBus eventBus)
     {
         using var subscription = eventBus.SubscribeChannel(streamId);
-        var lastEventId = ParseLastEventId(httpContext);
+        // A conversation that goes on gives its stream from where the last turn left it (?after=), not from the start.
+        var lastEventId = ParseLastEventId(httpContext) ?? (long.TryParse(httpContext.Request.Query["after"], out var after) ? after : null);
         var replay = eventBus.ReplayChannel(streamId, lastEventId, subscription.StartVersion);
         // Channel streams span the full execution (potentially multiple nested runs).
         // We must NOT close the connection on terminal events from individual sub-runs

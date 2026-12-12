@@ -50,7 +50,7 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
     /// <summary>
     /// RunId of the parent run; null for root runs.
     /// Computed from <see cref="Parent"/> when available; falls back to a stored value
-    /// for contexts reconstructed without a parent object (e.g. <see cref="FromCorrelationContext"/>).
+    /// for contexts reconstructed without a parent object (a run read back from its record).
     /// </summary>
     public string? ParentRunId
     {
@@ -60,6 +60,13 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
 
     /// <summary>nodeId or topologyPositionId in the parent that triggered this run.</summary>
     public string? StepId { get; set; }
+
+    /// <summary>
+    /// The path of what called this run in its execution, as its calls to the models are counted (<c>booking/flight</c>); null for
+    /// the top run. Saved, because a run taken up again on its own has nothing above it to say so, and <see cref="StepId"/> of a
+    /// team's member is a task, not a position.
+    /// </summary>
+    public string? UsagePath { get; set; }
 
     // ── Shared execution context ──────────────────────────────────────────────
 
@@ -196,6 +203,12 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
     /// itself just reconstructed from a durable record with a minimal placeholder (see
     /// <see cref="FromRecord"/>) and the real one (carrying e.g. StreamId) is now available.
     /// </summary>
+    /// <summary>
+    /// Set by whoever takes a run up again after a durable pause, read once by what it runs: it goes on with what it was doing
+    /// (an agent goes on with its conversation, not given its input once more). Never saved.
+    /// </summary>
+    public bool GoesOnFromPause { get; set; }
+
     public void PrepareForResume(ExecutionContext? execution = null)
     {
         IsResume = true;
@@ -234,6 +247,23 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
     /// after a restart, each is a <see cref="JsonElement"/> its tool turns back into its own shape.
     /// </summary>
     public ConcurrentDictionary<string, object?> ToolState { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Where the agent turn this run stopped in stands — its conversation and what it waits for — while it is stopped (a question
+    /// to a person, a durable pause). Saved with the run's record: taken up again, even after a restart, the run goes on from it,
+    /// whatever session its agent has (a session is the memory from one execution to the next, not where a run stands). Plain
+    /// data that the agent reads back; null when the run is not stopped in a turn.
+    /// </summary>
+    public JsonElement? Conversation { get; set; }
+
+    /// <summary>
+    /// The job this run worked on is finished: said by the one who decides it (the agent on its own, the manager, a peer of a
+    /// Handoff), or by how the run ends where nobody does. A reply that ends a turn leaves it false.
+    /// </summary>
+    public bool JobFinished { get; set; }
+
+    /// <summary>The top run of this one's tree: itself when it has no parent.</summary>
+    public RunContext Top => Parent?.Top ?? this;
 
     // ── Thread-safe mutation (was IRunRepository's UpsertStep/AddTransition/etc.) ─────────────
 
@@ -313,6 +343,21 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
     }
 
     /// <summary>Sets lifecycle status/error/completion. Auto-stamps <see cref="CompletedAt"/> on a terminal status if not already set.</summary>
+    /// <summary>True once it has completed, failed or was cancelled: nothing more happens in it, unlike a run that waits, or one a restart interrupted.</summary>
+    public bool HasEnded => Status is RunStatus.Completed or RunStatus.Failed or RunStatus.Cancelled;
+
+    /// <summary>A run that ended goes on with a new turn: it is at work again, and what it said of its end no longer holds.</summary>
+    public void GoOn()
+    {
+        lock (_gate)
+        {
+            Status = RunStatus.Pending;
+            Error = null;
+            CompletedAt = null;
+            JobFinished = false;
+        }
+    }
+
     public void SetStatus(RunStatus status, string? error = null, DateTimeOffset? completedAt = null)
     {
         lock (_gate)
@@ -373,6 +418,9 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
             Control?.Cancel();
             Status = RunStatus.Cancelled;
             CompletedAt = DateTimeOffset.UtcNow;
+            // A step that was going on, or waiting for an answer, ends with the run: it no longer says it waits.
+            foreach (var step in Steps.Values.Where(s => s.Status is RunStatus.Running or RunStatus.WaitingForInput or RunStatus.Paused))
+                step.Status = RunStatus.Cancelled;
             return true;
         }
     }
@@ -382,7 +430,7 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
         lock (_gate)
         {
             var runId = Guid.TryParse(RunId, out var g) ? g : Guid.Empty;
-            return new RunInspectorSnapshot(RunId: runId, EntityKind: Kind.ToString(), Status: Status, Steps: Steps.Values.Select(s => s.ToSnapshot()).ToList(), Handoffs: Transitions, Logs: Logs, Errors: Errors, TranscriptSummary: LastTranscriptSummary, CallSequence: BuildCallSequence());
+            return new RunInspectorSnapshot(RunId: runId, EntityKind: Kind.ToString(), Status: Status, Steps: Steps.Values.Select(s => s.ToSnapshot()).ToList(), Handoffs: Transitions, Logs: Logs, Errors: Errors, TranscriptSummary: LastTranscriptSummary, CallSequence: BuildCallSequence(), JobFinished: JobFinished);
         }
     }
 
@@ -411,7 +459,9 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
             if (taskId is null || agentId is null) continue;
             var occurredAt = entry.TryGetProperty("occurredAt", out var o) && o.TryGetDateTimeOffset(out var dt) ? dt : (DateTimeOffset?)null;
             var content = entry.TryGetProperty("content", out var c) ? c.GetString() : null;
-            sequence.Add(new RunStepCallSnapshot(taskId, agentId, RunStatus.Completed, occurredAt, content));
+            // What this call received: each call its own, where a member's step keeps only its latest.
+            var input = entry.TryGetProperty("input", out var i) && i.ValueKind == JsonValueKind.String ? i.GetString() : null;
+            sequence.Add(new RunStepCallSnapshot(taskId, agentId, RunStatus.Completed, occurredAt, content, input));
         }
 
         // Not just Running: a member's turn that ends by asking the actual human a question
@@ -425,7 +475,7 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
             if (step.AgentTopologyPositionId is { } activeId &&
                 step.Status is RunStatus.Running or RunStatus.WaitingForInput or RunStatus.Paused)
             {
-                sequence.Add(new RunStepCallSnapshot($"{RunId}-current-{activeId}", activeId, step.Status, null));
+                sequence.Add(new RunStepCallSnapshot($"{RunId}-current-{activeId}", activeId, step.Status, null, step.Inputs.TryGetValue("input", out var current) ? current?.ToString() : null));
             }
         }
 
@@ -444,7 +494,7 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
             var lastTranscriptSummary = OwnTranscriptScope?.Summary;
             var stepsSnapshot = Steps.Count > 0 ? JsonSerializer.SerializeToElement(Steps.Values.Select(s => s.ToSnapshot()).ToList()) : (JsonElement?)null;
             var transitionsSnapshot = Transitions.Count > 0 ? JsonSerializer.SerializeToElement(Transitions) : (JsonElement?)null;
-            return new(RunId, Kind.ToString(), Status, CreatedAt, EntityId, Execution.ExecutionId, ParentRunId, StepId, SessionId, Error, CompletedAt, PayloadType, Payload, lastTranscriptSummary, stepsSnapshot, transitionsSnapshot, Logs.Count > 0 ? [.. Logs] : null, Errors.Count > 0 ? [.. Errors] : null, ToolState.IsEmpty ? null : JsonSerializer.SerializeToElement(ToolState.ToDictionary(e => e.Key, e => e.Value), JsonSerializerOptions.Web));
+            return new(RunId, Kind.ToString(), Status, CreatedAt, EntityId, Execution.ExecutionId, ParentRunId, StepId, SessionId, Error, CompletedAt, PayloadType, Payload, lastTranscriptSummary, stepsSnapshot, transitionsSnapshot, Logs.Count > 0 ? [.. Logs] : null, Errors.Count > 0 ? [.. Errors] : null, ToolState.IsEmpty ? null : JsonSerializer.SerializeToElement(ToolState.ToDictionary(e => e.Key, e => e.Value), JsonSerializerOptions.Web), Conversation, UsagePath, JobFinished);
         }
     }
 
@@ -485,8 +535,22 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
 
         if (execution.CurrentRunId is { } currentRunId)
         {
-            return await repository.FindAsync(currentRunId, ct).ConfigureAwait(false)
+            var current = await repository.FindAsync(currentRunId, ct).ConfigureAwait(false)
                 ?? throw new InvalidOperationException($"Execution '{execution.ExecutionId}' records CurrentRunId '{currentRunId}' but no such run exists — refusing to silently start a replacement run.");
+            if (!current.HasEnded)
+                return current;
+
+            // A run that ended does not end the conversation: the next message is a new turn. An agent keeps its one run (its id
+            // is its execution's, and what it remembers is keyed by it); a team goes on in a new run, with what it knows so far.
+            if (kind == RunKind.Agent)
+            {
+                current.GoOn();
+                return current;
+            }
+
+            var next = new RunContext { RunId = Guid.NewGuid().ToString("D"), EntityId = entityId, Kind = kind, Execution = execution, OwnTranscriptScope = new TranscriptScope { Summary = current.LastTranscriptSummary } };
+            await repository.AddAsync(next, ct).ConfigureAwait(false);
+            return next;
         }
 
         var runId = kind == RunKind.Agent ? execution.ExecutionId : Guid.NewGuid().ToString("D");
@@ -528,8 +592,10 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
             Kind = Enum.TryParse<RunKind>(r.EntityKind, out var k) ? k : default,
             _parentRunId = r.ParentRunId,
             StepId = r.StepId,
+            UsagePath = r.UsagePath,
             SessionId = r.SessionId,
             Status = r.Status,
+            JobFinished = r.JobFinished,
             Error = r.Error,
             CreatedAt = r.CreatedAt,
             CompletedAt = r.CompletedAt,
@@ -537,6 +603,7 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
             Payload = r.Payload,
             _execution = ExecutionContext.CreateMinimal(r.ExecutionId),
             OwnTranscriptScope = r.LastTranscriptSummary is not null ? new TranscriptScope { Summary = r.LastTranscriptSummary } : null,
+            Conversation = r.Conversation,
         };
         RestoreStepHistory(ctx, r);
         return ctx;
@@ -599,6 +666,7 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
             EntityId = childEntityId,
             Kind = childKind,
             StepId = stepId,
+            UsagePath = Agentivity.Infrastructure.Core.Llm.Usage.LlmCallScope.Current?.StepPath,
             Parent = this,
             IsResume = isResume,
         };
@@ -608,20 +676,6 @@ public sealed class RunContext : IRecordConvertible<RunRecord>
     /// Produces an <see cref="ExecutionCorrelationContext"/> for telemetry and the workflow engine.
     /// </summary>
     public ExecutionCorrelationContext ToCorrelationContext() => new(RunId: Guid.TryParse(RunId, out var g) ? g : Guid.NewGuid(), EntityId: EntityId, TraceId: Execution.ExecutionId, SpanId: RunId, ParentSpanId: ParentRunId, NodeRunId: Kind == RunKind.Agent ? RunId : ParentRunId, NodeExecutionId: StepId);
-
-    /// <summary>
-    /// Reconstructs a <see cref="RunContext"/> from an <see cref="ExecutionCorrelationContext"/>.
-    /// </summary>
-    public static RunContext FromCorrelationContext(ExecutionCorrelationContext ctx, RunKind kind = RunKind.Workflow) =>
-        new()
-        {
-            RunId = ctx.RunId.ToString("D"),
-            EntityId = ctx.EntityId,
-            Kind = kind,
-            Execution = ExecutionContext.CreateMinimal(ctx.TraceId),
-            ParentRunId = ctx.NodeRunId ?? ctx.ParentSpanId,
-            StepId = ctx.NodeExecutionId,
-        };
 
     /// <summary>
     /// Creates a root <see cref="RunContext"/> (no parent) for a new run.
@@ -686,7 +740,10 @@ public sealed class RunStepEntry
 
     public DebugTraceItem? Trace { get; set; }
 
-    public RunStepSnapshot ToSnapshot() => new(Id, Name, Kind, SubType, Status, Inputs, Outputs, Logs, Error, AgentTopologyPositionId, MemberEntityId, MemberEntityKind, Trace);
+    /// <summary>See <see cref="RunStepSnapshot.Activity"/>.</summary>
+    public string? Activity { get; set; }
+
+    public RunStepSnapshot ToSnapshot() => new(Id, Name, Kind, SubType, Status, Inputs, Outputs, Logs, Error, AgentTopologyPositionId, MemberEntityId, MemberEntityKind, Trace, Activity);
 
     /// <summary>Reconstructs a mutable entry from its immutable snapshot — the durable-restore
     /// counterpart of <see cref="ToSnapshot"/>, used when rehydrating <see cref="RunContext.Steps"/>
@@ -707,6 +764,7 @@ public sealed class RunStepEntry
             MemberEntityId = s.MemberEntityId,
             MemberEntityKind = s.MemberEntityKind,
             Trace = s.Trace,
+            Activity = s.Activity,
         };
         entry.Logs.AddRange(s.Logs);
         return entry;

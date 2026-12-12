@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Agentivity.Domain.Team;
 using Agentivity.Infrastructure.Core.Json;
+using Agentivity.Infrastructure.Hosting;
 using Agentivity.Infrastructure.Repository.Entities;
 using Agentivity.Infrastructure.Templates;
 using Agentivity.Infrastructure.Workflow.Services.CredentialsManagement;
@@ -13,8 +14,10 @@ namespace Agentivity.Infrastructure.Agentic.Library;
 
 /// <summary>
 /// Packs a use case into one Template file: the root (a team, a workflow or an agent), everything it calls — members, agents,
-/// nested teams and workflows, shared data tables with their rows — and what the marketplace needs to present it. The contents
-/// are found the way the model replacement finds them: from the root, following every reference level after level, each item once.
+/// nested teams and workflows, shared data tables with their rows, the schedules that start any of them where the plan has
+/// Schedules — and what the marketplace needs to present it. A Template may hold several Solutions that work together on the
+/// same data (its <c>roots</c>): what they share is carried once. The contents are found the way the model replacement finds
+/// them: from the roots, following every reference level after level, each item once.
 /// The format is described in <c>delivery/features/templates/template-format.md</c>.
 /// </summary>
 public sealed partial class TemplateExporter(
@@ -23,7 +26,8 @@ public sealed partial class TemplateExporter(
     IEntityRepository<WorkflowEntity> workflows,
     CredentialsService credentials,
     IEnumerable<ITemplateDataTableSource> dataTables,
-    IEnumerable<ITemplateKnowledgeBaseSource>? knowledgeBases = null
+    IEnumerable<ITemplateKnowledgeBaseSource>? knowledgeBases = null,
+    IScheduleBook? schedules = null
 )
 {
     public const int MaxFileBytes = 5 * 1024 * 1024;
@@ -60,8 +64,13 @@ public sealed partial class TemplateExporter(
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Root);
 
-        var collected = await CollectAsync(request.Root, request.IncludeRows, cancellationToken).ConfigureAwait(false);
+        var roots = request.AllRoots;
+        var collected = await CollectAsync(roots, request.IncludeRows, cancellationToken).ConfigureAwait(false);
         var root = collected.Items[0];
+
+        // What starts on its own travels with what it starts, where the plan has Schedules; never otherwise.
+        var startable = collected.Items.Where(i => i.Kind is "agent" or "team" or "workflow").Select(i => i.Id).ToList();
+        var planned = schedules is { Offered: true } && request.IncludeSchedules ? await schedules.StartingAsync(startable, cancellationToken).ConfigureAwait(false) : [];
 
         var allCredentials = await credentials.GetAllAsync(cancellationToken).ConfigureAwait(false);
         var families = FamiliesOf(collected, allCredentials);
@@ -70,7 +79,7 @@ public sealed partial class TemplateExporter(
         var suggestion = Suggest(request, root, collected.RootGoal);
         var values = Validate(request, suggestion, problems);
 
-        var file = BuildFile(request, values, collected, families, request.Root);
+        var file = BuildFile(request, values, collected, families, roots, planned);
         var text = file.ToJsonString();
         var size = Encoding.UTF8.GetByteCount(text);
 
@@ -115,11 +124,17 @@ public sealed partial class TemplateExporter(
             collected.Items.Count(i => i.Kind == "team"),
             collected.Items.Count(i => i.Kind == "workflow"),
             collected.Items.Count(i => i.Kind == "datatable"),
-            collected.Items.Count(i => i.Kind == KnowledgeBaseKind)
+            collected.Items.Count(i => i.Kind == KnowledgeBaseKind),
+            planned.Count,
+            roots.Count
         );
         var contents = collected.Items.Select(i => new TemplateContentItem(i.Kind, i.Id, i.Name, i.Role, i.Depth)).ToList();
+        contents.AddRange(planned.Select((s, n) => new TemplateContentItem(ScheduleKind, $"{ScheduleKind}:{n}", s.Name, collected.Items.FirstOrDefault(i => i.Id == s.TargetId)?.Name, 1)));
 
-        return new TemplateExportResult(suggestion, counts, contents, collected.Unresolved, families, problems, size, preview || problems.Count > 0 ? null : file, collected.ToConfigure);
+        return new TemplateExportResult(suggestion, counts, contents, collected.Unresolved, families, problems, size, preview || problems.Count > 0 ? null : file, collected.ToConfigure)
+        {
+            LastChangedAt = collected.Items.Max(i => i.UpdatedAt),
+        };
     }
 
     // ── Contents ──────────────────────────────────────────────────────────────────────────────
@@ -127,13 +142,16 @@ public sealed partial class TemplateExporter(
     /// <summary>The kind of a Knowledge Base among the entities of a Template.</summary>
     public const string KnowledgeBaseKind = TemplateReferences.KnowledgeBaseKind;
 
-    private sealed record Item(string Kind, string Id, string Name, string? Role, int Depth, JsonNode Entry, IReadOnlyList<string> Tags, IReadOnlyList<string>? ToConfigure = null);
+    /// <summary>A schedule among the contents of a Template (kept apart from its entities, in <c>schedules</c>).</summary>
+    public const string ScheduleKind = "schedule";
+
+    private sealed record Item(string Kind, string Id, string Name, string? Role, int Depth, JsonNode Entry, IReadOnlyList<string> Tags, IReadOnlyList<string>? ToConfigure = null, DateTimeOffset? UpdatedAt = null);
 
     private sealed record Collected(List<Item> Items, List<TemplateUnresolved> Unresolved, Dictionary<string, JsonArray> Rows, ISet<string> CredentialIds, bool HasModelNodes, string? RootGoal, List<TemplateToConfigure> ToConfigure);
 
     private readonly record struct Pending(string FromKind, string FromId, string FromName, int Depth, LibraryReference Reference);
 
-    private async Task<Collected> CollectAsync(TemplateRoot root, bool includeRows, CancellationToken cancellationToken)
+    private async Task<Collected> CollectAsync(IReadOnlyList<TemplateRoot> roots, bool includeRows, CancellationToken cancellationToken)
     {
         var items = new List<Item>();
         var unresolved = new List<TemplateUnresolved>();
@@ -147,7 +165,9 @@ public sealed partial class TemplateExporter(
 
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<(LibraryEntityKind Kind, string Id, int Depth)>();
-        queue.Enqueue((root.Kind, root.Id, 0));
+        // Every Solution first, so that each is a root even when another one calls it.
+        foreach (var root in roots)
+            queue.Enqueue((root.Kind, root.Id, 0));
 
         while (queue.Count > 0)
         {
@@ -164,7 +184,7 @@ public sealed partial class TemplateExporter(
                 {
                     var result = await agents.GetAsync(id, cancellationToken).ConfigureAwait(false);
                     var agent = result.IsSuccess && result.Value is not null ? result.Value : throw new TemplateExportException("entity_not_found", $"Agent '{id}' not found.");
-                    items.Add(new Item("agent", agent.Id, agent.Name, agent.Role, depth, JsonSerializer.SerializeToNode(agent, JsonDefaults.Default)!, agent.Tags));
+                    items.Add(new Item("agent", agent.Id, agent.Name, agent.Role, depth, JsonSerializer.SerializeToNode(agent, JsonDefaults.Default)!, agent.Tags, UpdatedAt: agent.UpdatedAt));
                     InspectGraph(agent.Graph, "agent", agent.Id, agent.Name, depth, pending, tables, bases, credentialIds, ref hasModelNodes);
                     break;
                 }
@@ -172,7 +192,7 @@ public sealed partial class TemplateExporter(
                 {
                     var result = await workflows.GetAsync(id, cancellationToken).ConfigureAwait(false);
                     var workflow = result.IsSuccess && result.Value is not null ? result.Value : throw new TemplateExportException("entity_not_found", $"Workflow '{id}' not found.");
-                    items.Add(new Item("workflow", workflow.Id, workflow.Name, workflow.Role, depth, JsonSerializer.SerializeToNode(workflow, JsonDefaults.Default)!, workflow.Tags));
+                    items.Add(new Item("workflow", workflow.Id, workflow.Name, workflow.Role, depth, JsonSerializer.SerializeToNode(workflow, JsonDefaults.Default)!, workflow.Tags, UpdatedAt: workflow.UpdatedAt));
                     InspectGraph(workflow, "workflow", workflow.Id, workflow.Name, depth, pending, tables, bases, credentialIds, ref hasModelNodes);
                     break;
                 }
@@ -180,8 +200,8 @@ public sealed partial class TemplateExporter(
                 {
                     var result = await teams.GetAsync(id, cancellationToken).ConfigureAwait(false);
                     var team = result.IsSuccess && result.Value is not null ? result.Value : throw new TemplateExportException("entity_not_found", $"Team '{id}' not found.");
-                    items.Add(new Item("team", team.Id, team.Name, team.Role, depth, JsonSerializer.SerializeToNode(team, JsonDefaults.Default)!, team.Tags));
-                    if (depth == 0)
+                    items.Add(new Item("team", team.Id, team.Name, team.Role, depth, JsonSerializer.SerializeToNode(team, JsonDefaults.Default)!, team.Tags, UpdatedAt: team.UpdatedAt));
+                    if (items.Count == 1)
                     {
                         rootGoal = team.Goal;
                     }
@@ -533,7 +553,7 @@ public sealed partial class TemplateExporter(
 
     // ── The file ──────────────────────────────────────────────────────────────────────────────
 
-    private static JsonObject BuildFile(TemplateExportRequest request, Values v, Collected collected, IReadOnlyList<string> families, TemplateRoot root)
+    private static JsonObject BuildFile(TemplateExportRequest request, Values v, Collected collected, IReadOnlyList<string> families, IReadOnlyList<TemplateRoot> roots, IReadOnlyList<ScheduleOutline> planned)
     {
         var file = new JsonObject
         {
@@ -580,14 +600,20 @@ public sealed partial class TemplateExporter(
         }
 
         file["createdAt"] = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
-        file["root"] = new JsonObject { ["kind"] = root.Kind.ToString().ToLowerInvariant(), ["id"] = collected.Items[0].Id };
+        file["root"] = new JsonObject { ["kind"] = roots[0].Kind.ToString().ToLowerInvariant(), ["id"] = collected.Items[0].Id };
+        // Several Solutions working together: each named once, the first being the root a reader of one root only still finds.
+        if (roots.Count > 1)
+        {
+            file["roots"] = new JsonArray([.. roots.Select(r => (JsonNode)new JsonObject { ["kind"] = r.Kind.ToString().ToLowerInvariant(), ["id"] = r.Id })]);
+        }
         file["requires"] = new JsonObject { ["credentials"] = new JsonArray(families.Select(f => (JsonNode?)f).ToArray()), ["plugins"] = new JsonArray() };
 
+        var rootIds = roots.Select(r => r.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var entities = new JsonArray();
         foreach (var item in collected.Items)
         {
             var entry = item.Entry.DeepClone();
-            if (item == collected.Items[0] && entry is JsonObject rootEntry)
+            if (item.Depth == 0 && rootIds.Contains(item.Id) && entry is JsonObject rootEntry)
             {
                 TagRoot(rootEntry);
             }
@@ -613,6 +639,25 @@ public sealed partial class TemplateExporter(
             }
 
             file["data"] = data;
+        }
+
+        // Each one names what it starts by its id in this file; the import points it at the copy it makes.
+        if (planned.Count > 0)
+        {
+            file["schedules"] = new JsonArray(
+                [
+                    .. planned.Select(s =>
+                        (JsonNode)new JsonObject
+                        {
+                            ["name"] = s.Name,
+                            ["target"] = s.TargetId,
+                            ["input"] = s.Input,
+                            ["rhythm"] = JsonNode.Parse(s.Rhythm.GetRawText()),
+                            ["active"] = s.Active,
+                        }
+                    ),
+                ]
+            );
         }
 
         return file;

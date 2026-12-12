@@ -42,6 +42,7 @@ public sealed class SqliteWorkspaceObjectStoreProvider(IConfiguration configurat
         ArgumentException.ThrowIfNullOrWhiteSpace(rootPath);
         var place = rootPath.Trim().TrimEnd('/', '\\');
         var domain = Path.GetFileNameWithoutExtension(place);
-        return new SqliteWorkspaceObjectStore(_databasePath, string.IsNullOrWhiteSpace(domain) ? rootPath : domain, loggerFactory.CreateLogger<SqliteWorkspaceObjectStore>(), takeOverFrom: place, types);
+        var named = string.IsNullOrWhiteSpace(domain) ? rootPath : domain;
+        return new SqliteWorkspaceObjectStore(_databasePath, types?.Domain ?? named, loggerFactory.CreateLogger<SqliteWorkspaceObjectStore>(), takeOverFrom: place, types, takenOverAs: named);
     }
 }

@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -50,10 +50,14 @@ public sealed class NodeCapabilityContributor : ICapabilityContributor
             details["example"] = meta!.Example;
         if (node.GetCredentialsTemplateId() is { Length: > 0 } credentials)
             details["credentialsTemplateId"] = credentials;
+        if (node.App is { } app)
+            details["app"] = AppJson(app);
 
         var keywords = new List<string> { nodeClass };
         if (effects is { } e)
             keywords.AddRange(e.ToNames());
+        if (node.App is { } named)
+            keywords.Add(named.Name);
 
         return new CapabilityDescriptor
         {
@@ -69,6 +73,33 @@ public sealed class NodeCapabilityContributor : ICapabilityContributor
             Card = Card(node, meta, nodeClass, inputs, outputs, inputPorts, outputPorts),
         };
     }
+
+    /// <summary>The names a role is written with, in the catalog and in what the Assistant reads.</summary>
+    public static string RoleName(NodeAppRole role) =>
+        role switch
+        {
+            NodeAppRole.Step => "step",
+            NodeAppRole.AgentTool => "agent_tool",
+            NodeAppRole.Channel => "channel",
+            _ => throw new ArgumentOutOfRangeException(nameof(role), role, null),
+        };
+
+    // The application a node belongs to, what it is for it, and what the application can do and start through it.
+    private static JsonObject AppJson(NodeApp app) =>
+        new()
+        {
+            ["id"] = app.Id,
+            ["name"] = app.Name,
+            ["role"] = RoleName(app.Role),
+            ["operations"] = new JsonArray(
+                [
+                    .. app.Operations.Select(o =>
+                        (JsonNode)new JsonObject { ["key"] = o.Key, ["label"] = o.Label, ["description"] = o.Description, ["reads"] = o.Reads, ["forAgents"] = o.ForAgents, ["switch"] = o.SwitchInput }
+                    ),
+                ]
+            ),
+            ["triggers"] = new JsonArray([.. app.Triggers.Select(t => (JsonNode)new JsonObject { ["key"] = t.Key, ["label"] = t.Label, ["description"] = t.Description })]),
+        };
 
     private static JsonNode InputJson(NodeInputDescriptor input)
     {
@@ -92,6 +123,8 @@ public sealed class NodeCapabilityContributor : ICapabilityContributor
             json["assetKind"] = input.Ui!.AssetKind;
         if (input.TriggersReconfigure)
             json["triggersReconfigure"] = true;
+        if (ListEntries.Of(input.Ui) is { Count: > 0 } entries)
+            json["entries"] = JsonSerializer.SerializeToNode(entries);
         return json;
     }
 
@@ -152,7 +185,7 @@ public sealed class NodeCapabilityContributor : ICapabilityContributor
                 sb.Append(" (").Append(input.Type);
                 if (!string.IsNullOrWhiteSpace(input.Ui?.AssetKind))
                     sb.Append(": ").Append(input.Ui!.AssetKind);
-                if (input.Choices is { Count: > 0 } choices)
+                if (input.Choices is { Count: > 0 } choices && input.Ui?.ChoiceNotes is null)
                 {
                     sb.Append(": ").Append(string.Join(" | ", choices.Take(MaxChoicesInCard).Select(c => c.Value)));
                     if (choices.Count > MaxChoicesInCard)
@@ -164,7 +197,14 @@ public sealed class NodeCapabilityContributor : ICapabilityContributor
                 sb.Append(')');
                 if (!string.IsNullOrWhiteSpace(input.Description))
                     sb.Append(" — ").Append(input.Description);
+                if (input.Ui?.RequiredWhen is { Count: > 0 } needed)
+                    sb.Append(" Required for ").Append(string.Join(", ", needed.Values.SelectMany(v => v))).Append('.');
                 sb.AppendLine();
+                // A list input: what each of its entries holds, as JSON objects with these keys (* = required in an entry).
+                if (ListEntries.Of(input.Ui) is { Count: > 0 } entries)
+                    sb.Append("  A JSON list; each entry: ").AppendLine(ListEntries.Describe(entries));
+                foreach ((string value, string note) in input.Ui?.ChoiceNotes ?? new Dictionary<string, string>())
+                    sb.Append("  - ").Append(value).Append(": ").AppendLine(note);
             }
         }
 

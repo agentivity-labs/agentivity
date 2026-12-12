@@ -37,18 +37,57 @@ public static class AgentivityAuthentication
     public const string KeyHeader = "x-api-key";
 
     public const string SessionClaim = "agentivity:session";
+
     public const string KeyScopeClaim = "agentivity:key-scope";
-    public const string KeyElementClaim = "agentivity:key-element";
     public const string KeyPerMinuteClaim = "agentivity:key-per-minute";
 
-    /// <summary>How many executions a key for a web page may start a minute, when it does not say.</summary>
+    /// <summary>The App a request comes through, when a user of it makes it (with its user token).</summary>
+    public const string AppClaim = "agentivity:app";
+
+    /// <summary>An agent, team or workflow the App of the request shows (one claim each).</summary>
+    public const string AppElementClaim = "agentivity:app-element";
+
+    /// <summary>A whole space the App of the request opens (one claim each).</summary>
+    public const string AppSpaceClaim = "agentivity:app-space";
+
+    /// <summary>The App of the request opens every Solution.</summary>
+    public const string AppSolutionsClaim = "agentivity:app-solutions";
+
+    /// <summary>A demo: how many executions each of its visitors starts a day, and all of them together.</summary>
+    public const string AppVisitorPerDayClaim = "agentivity:app-visitor-per-day";
+
+    public const string AppPerDayClaim = "agentivity:app-per-day";
+
+    /// <summary>
+    /// A key whose users' conversations the people signed in through the App of the request see, when they may see the executions
+    /// of others (one claim each; see <c>App.SeesKeys</c>).
+    /// </summary>
+    public const string AppSeesClaim = "agentivity:app-sees";
+
+    /// <summary>The keys whose users' conversations the people signed in through the App of the request see.</summary>
+    public static IReadOnlyList<string> AppSeesOf(ClaimsPrincipal principal) => [.. principal.FindAll(AppSeesClaim).Select(c => c.Value)];
+
+    /// <summary>How many executions a user of an App may start a minute, when the App does not say.</summary>
     public const int DefaultPerMinute = 30;
 
-    /// <summary>The element a publishable key may start, when the caller is one.</summary>
-    public static string? ElementOf(ClaimsPrincipal principal) => principal.FindFirstValue(KeyElementClaim);
-
-    /// <summary>How many executions a publishable key may start a minute, when the caller is one.</summary>
+    /// <summary>How many executions the user of an App may start a minute, when the caller is one.</summary>
     public static int PerMinuteOf(ClaimsPrincipal principal) => int.TryParse(principal.FindFirstValue(KeyPerMinuteClaim), out var perMinute) ? perMinute : DefaultPerMinute;
+
+    /// <summary>The App a request comes through (a user of it, with its token), or null.</summary>
+    public static string? AppOf(ClaimsPrincipal principal) => principal.FindFirstValue(AppClaim);
+
+    /// <summary>The agents, teams and workflows the App of the request shows, chosen one by one.</summary>
+    public static IReadOnlyList<string> AppElementsOf(ClaimsPrincipal principal) => [.. principal.FindAll(AppElementClaim).Select(c => c.Value)];
+
+    /// <summary>The whole spaces the App of the request opens.</summary>
+    public static IReadOnlyList<string> AppSpacesOf(ClaimsPrincipal principal) => [.. principal.FindAll(AppSpaceClaim).Select(c => c.Value)];
+
+    /// <summary>Whether the App of the request opens every Solution.</summary>
+    public static bool AppOpensSolutions(ClaimsPrincipal principal) => principal.HasClaim(c => c.Type == AppSolutionsClaim);
+
+    /// <summary>A visitor of a demo: what they, and all its visitors together, may start a day; null for any other caller.</summary>
+    public static (int VisitorPerDay, int PerDay)? DemoLimitsOf(ClaimsPrincipal principal) =>
+        int.TryParse(principal.FindFirstValue(AppVisitorPerDayClaim), out var visitor) && int.TryParse(principal.FindFirstValue(AppPerDayClaim), out var all) ? (visitor, all) : null;
 
     /// <summary>The session a request was made in, when a person signed in made it.</summary>
     public static string? SessionIdOf(ClaimsPrincipal principal) => principal.FindFirstValue(SessionClaim);
@@ -71,15 +110,13 @@ public static class AgentivityAuthentication
         services.AddSingleton(sp => new MonthlyRuns(sp.GetRequiredService<IWorkspaceObjectStore>(), sp.GetRequiredService<TimeProvider>()));
         // At the same time, how long, the disk: what the edition allows of the executions besides the month.
         services.AddSingleton<ExecutionLimits>();
-        // The update of a hosted workspace: nothing new starts while it drains (WorkspaceMaintenance).
-        services.TryAddSingleton<Agentivity.Infrastructure.Hosting.WorkspaceMaintenance>();
         services.AddHostedService<ExecutionDurationWatch>();
 
         // The outbound policy of the instance, from the settings of the operator, unless a module keeps more of it.
         if (!services.Any(d => d.ServiceType == typeof(IOutboundPolicyOwner)))
             services.AddHostedService<OutboundOperatorPolicy>();
 
-        services.AddSingleton<PublishableStarts>();
+        services.AddSingleton<AppStarts>();
         services.AddSingleton<IFeatureContributor, EditionFeatureContributor>();
         services.TryAddSingleton<ICallerAuthenticator, LocalOwnerAuthenticator>();
         services.AddAuthentication(Scheme).AddScheme<AuthenticationSchemeOptions, AgentivityAuthenticationHandler>(Scheme, null);
@@ -108,10 +145,6 @@ public static class AgentivityAuthentication
     public static TBuilder PeopleOnly<TBuilder>(this TBuilder builder)
         where TBuilder : IEndpointConventionBuilder => builder.WithMetadata(new PeopleOnlyMetadata());
 
-    /// <summary>Makes the route one a key reaches only with <paramref name="scope"/> (one of <see cref="KeyScopes"/>); by default, <see cref="KeyScopes.Api"/>.</summary>
-    public static TBuilder KeyScope<TBuilder>(this TBuilder builder, string scope)
-        where TBuilder : IEndpointConventionBuilder => builder.WithMetadata(new KeyScopeMetadata(scope));
-
     /// <summary>
     /// Makes the route answer anyone, signed in or not. <paramref name="why"/> says what protects it instead (a signature, nothing
     /// to protect…): a route is public only on purpose.
@@ -132,8 +165,6 @@ public sealed record PublicRouteMetadata(string Why);
 /// <summary>Only a person signed in calls the route (see <see cref="AgentivityAuthentication.PeopleOnly"/>).</summary>
 public sealed record PeopleOnlyMetadata;
 
-/// <summary>What a key needs to reach the route (see <see cref="AgentivityAuthentication.KeyScope"/>).</summary>
-public sealed record KeyScopeMetadata(string Scope);
 
 /// <summary>Says who makes a request, and what to answer when nobody does.</summary>
 public interface ICallerAuthenticator
@@ -216,7 +247,7 @@ public sealed class OutboundOperatorPolicy(IConfiguration configuration, ILogger
 /// (on or off), and the feature "edition" that names it and carries its limits (<c>limit.maxApiKeys:20</c>; a limit not there is no
 /// limit).
 /// </summary>
-public sealed class EditionFeatureContributor(IEdition edition) : IFeatureContributor
+public sealed class EditionFeatureContributor(IEdition edition, IEnumerable<IEditionCapabilities>? more = null) : IFeatureContributor
 {
     public const string EditionKey = "edition";
 
@@ -224,13 +255,17 @@ public sealed class EditionFeatureContributor(IEdition edition) : IFeatureContri
     {
         [EditionFeatures.Auth] = ("Sign-in", "A person signs in to use the instance, and a program gives a key."),
         [EditionFeatures.Mcp] = ("MCP server", "The agents, teams and workflows as tools for an AI assistant."),
-        [EditionFeatures.PublishableKeys] = ("Keys for web pages", "A web page talks to one published agent, team or workflow."),
+        [EditionFeatures.PublishableKeys] = ("API key users", "Lets an API key give your Solutions to the users of a website, a mobile app or a program, each with their own conversations."),
         [EditionFeatures.Spaces] = ("Spaces", "Several spaces, each with its people."),
         [EditionFeatures.Groups] = ("Groups", "Groups of people, who get their roles together."),
         [EditionFeatures.Observability] = ("Your own monitoring", "Traces, metrics and logs sent to your OpenTelemetry collector."),
+        [EditionFeatures.Observation] = ("Observation", "A team or a workflow read through its groups, errors, tokens and latency."),
+        [EditionFeatures.Monitoring] = ("Monitoring", "The measures of the workspace kept by the hour, to read them over time, by model, by agent, team or workflow."),
         [EditionFeatures.Sso] = ("Single sign-on", "Signing in through the identity provider of an organisation."),
         [EditionFeatures.Audit] = ("Audit journal", "The screen of the journal of who came in and what changed."),
         [EditionFeatures.Schedules] = ("Schedules", "Agents, teams and workflows started on their own at the times chosen."),
+        [EditionFeatures.Desk] = ("Desk by Agentivity", "People who use the agents, teams and workflows without building them, on seats of their own."),
+        [EditionFeatures.FileStorage] = ("Your own file storage", "The files of the workspace kept in a storage of your own, compatible with S3 (AWS S3, OVHcloud, Scaleway, MinIO…)."),
     };
 
     public IReadOnlyCollection<FeatureDescriptor> GetFeatures() =>
@@ -246,9 +281,7 @@ public sealed class EditionFeatureContributor(IEdition edition) : IFeatureContri
                 Capabilities = [
                     $"edition:{edition.Name}",
                     .. EditionLimits.All.Where(l => edition.Limit(l) is not null).Select(l => $"limit.{l}:{edition.Limit(l)}"),
-                    .. edition.HasPlan ? Array.Empty<string>() : ["plan:none"],
-                    // beyond.maxUsers:3/1@2026-11-06T09:00:00Z — 3 people for a plan of 1, the ones added last held out from then.
-                    .. edition.Beyond.Select(b => $"beyond.{b.Key}:{b.Value.Count}/{b.Value.Most}@{b.Value.HeldOutFrom.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}"),
+                    .. (more ?? []).SelectMany(m => m.Capabilities()),
                 ],
             },
             .. EditionFeatures.All.Select(feature => new FeatureDescriptor
@@ -262,4 +295,10 @@ public sealed class EditionFeatureContributor(IEdition edition) : IFeatureContri
                 Capabilities = feature == EditionFeatures.Auth ? [$"edition:{edition.Name}"] : [],
             }),
         ];
+}
+
+/// <summary>What a module says of the edition beside its features and limits, as capabilities of the edition.</summary>
+public interface IEditionCapabilities
+{
+    IEnumerable<string> Capabilities();
 }

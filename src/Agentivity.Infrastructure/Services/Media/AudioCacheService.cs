@@ -1,6 +1,8 @@
 using Agentivity.Domain.Arguments;
 using Agentivity.Infrastructure.Core;
+using Agentivity.Infrastructure.Identity;
 using Agentivity.Infrastructure.Options;
+using Agentivity.Infrastructure.Storage.Files;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -14,22 +16,21 @@ namespace Agentivity.Infrastructure.Workflow.Services.Media;
 /// </summary>
 public sealed class AudioCacheService
 {
-    private readonly string _cacheDirectory;
+    private const string Area = FileAreas.Audio;
+    private readonly IFileStore _files;
     private readonly AudioCacheOptions _options;
     private readonly IMediaResourceUrlResolver _urlResolver;
     private readonly ILogger<AudioCacheService> _logger;
+    private readonly IEdition? _edition;
 
-    public AudioCacheService(IOptions<AudioCacheOptions> options, IMediaResourceUrlResolver urlResolver, ILogger<AudioCacheService> logger)
+    public AudioCacheService(IOptions<AudioCacheOptions> options, IMediaResourceUrlResolver urlResolver, ILogger<AudioCacheService> logger, IEdition? edition = null, IFileStore? files = null)
     {
+        _edition = edition;
         _options = options?.Value ?? new AudioCacheOptions();
-        _cacheDirectory = PathResolver.Resolve(_options.Directory);
         _urlResolver = urlResolver ?? throw new ArgumentNullException(nameof(urlResolver));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-
-        Directory.CreateDirectory(_cacheDirectory);
+        _files = files ?? new DiskFileStore(new Dictionary<string, string> { [Area] = PathResolver.Resolve(_options.Directory) });
     }
-
-    public string CacheDirectory => _cacheDirectory;
 
     /// <summary>Stores raw audio bytes into the cache.</summary>
     public async ValueTask<AudioRef> CacheFromBytesAsync(byte[] bytes, string mimeType = "audio/mpeg", double? durationSeconds = null, CancellationToken cancellationToken = default)
@@ -37,9 +38,8 @@ public sealed class AudioCacheService
         var id = Guid.NewGuid().ToString("N");
         var extension = GetExtensionFromMimeType(mimeType);
         var fileName = $"{id}{extension}";
-        var localPath = Path.Combine(_cacheDirectory, fileName);
-
-        await File.WriteAllBytesAsync(localPath, bytes, cancellationToken).ConfigureAwait(false);
+        await _files.WriteAsync(Area, fileName, bytes, mimeType, cancellationToken).ConfigureAwait(false);
+        var localPath = _files.LocalPathOf(Area, fileName);
 
         _logger.LogDebug("Audio cached from bytes: {FileName} ({Size} bytes)", fileName, bytes.Length);
 
@@ -56,82 +56,70 @@ public sealed class AudioCacheService
         };
     }
 
-    public string? GetCachedAudioPath(string audioId)
+    /// <summary>The file of <paramref name="id"/> in the store (its name carries its extension), or null.</summary>
+    public async ValueTask<StoredFile?> FindAsync(string id, CancellationToken cancellationToken = default) =>
+        IsId(id) ? await _files.FindByIdAsync(Area, id, cancellationToken: cancellationToken).ConfigureAwait(false) : null;
+
+    /// <summary>The bytes of <paramref name="id"/>, or null when it is not (or no longer) kept.</summary>
+    public async ValueTask<byte[]?> ReadBytesAsync(string id, CancellationToken cancellationToken = default) =>
+        await FindAsync(id, cancellationToken).ConfigureAwait(false) is { } file ? await _files.ReadAllBytesAsync(Area, file.Name, cancellationToken).ConfigureAwait(false) : null;
+
+    /// <summary>The content of <paramref name="id"/> to read, with its name; null when it is not kept.</summary>
+    public async ValueTask<(Stream Content, string Name, string? LocalPath)?> OpenAsync(string id, CancellationToken cancellationToken = default)
     {
-        var files = Directory.GetFiles(_cacheDirectory, $"{audioId}.*");
-        return files.Length > 0 ? files[0] : null;
+        if (await FindAsync(id, cancellationToken).ConfigureAwait(false) is not { } file || await _files.OpenReadAsync(Area, file.Name, cancellationToken).ConfigureAwait(false) is not { } content)
+            return null;
+        return (content, file.Name, _files.LocalPathOf(Area, file.Name));
     }
 
-    public bool Delete(string audioId)
+    public async ValueTask<bool> DeleteAsync(string id, CancellationToken cancellationToken = default)
     {
-        var path = GetCachedAudioPath(audioId);
-        if (path is null || !File.Exists(path))
-        {
+        if (await FindAsync(id, cancellationToken).ConfigureAwait(false) is not { } file)
             return false;
-        }
-
         try
         {
-            File.Delete(path);
-            _logger.LogDebug("Deleted cached audio: {AudioId}", audioId);
-            return true;
+            return await _files.DeleteAsync(Area, file.Name, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to delete cached audio: {AudioId}", audioId);
+            _logger.LogWarning(ex, "Failed to delete cached file: {Id}", id);
             return false;
         }
     }
 
-    public ValueTask<int> CleanupExpiredAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<int> CleanupExpiredAsync(CancellationToken cancellationToken = default)
     {
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-_options.RetentionDays);
-        var files = Directory.GetFiles(_cacheDirectory);
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-(_edition?.Limit(EditionLimits.HistoryDays) ?? _options.RetentionDays));
         var deletedCount = 0;
-
-        foreach (var file in files)
+        foreach (var file in await _files.ListAsync(Area, cancellationToken: cancellationToken).ConfigureAwait(false))
         {
             if (cancellationToken.IsCancellationRequested)
-            {
                 break;
-            }
-
-            var fileInfo = new FileInfo(file);
-            if (fileInfo.LastWriteTimeUtc < cutoff.UtcDateTime)
+            if (file.ModifiedAt >= cutoff)
+                continue;
+            try
             {
-                try
-                {
-                    File.Delete(file);
+                if (await _files.DeleteAsync(Area, file.Name, cancellationToken).ConfigureAwait(false))
                     deletedCount++;
-                    _logger.LogDebug("Deleted expired audio cache file: {FileName}", fileInfo.Name);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to delete audio cache file: {FileName}", fileInfo.Name);
-                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to delete expired cache file: {FileName}", file.Name);
             }
         }
-
         if (deletedCount > 0)
-        {
-            _logger.LogInformation("Cleaned up {Count} expired audio files from cache", deletedCount);
-        }
-
-        return ValueTask.FromResult(deletedCount);
+            _logger.LogInformation("Cleaned up {Count} expired {Area} files from cache", deletedCount, Area);
+        return deletedCount;
     }
 
-    public (int FileCount, long TotalSizeBytes) GetCacheStats()
+    public async ValueTask<(int FileCount, long TotalSizeBytes)> GetCacheStatsAsync(CancellationToken cancellationToken = default)
     {
-        var files = Directory.GetFiles(_cacheDirectory);
-        long totalSize = 0;
-
-        foreach (var file in files)
-        {
-            totalSize += new FileInfo(file).Length;
-        }
-
-        return (files.Length, totalSize);
+        var files = await _files.ListAsync(Area, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return (files.Count, files.Sum(f => f.Size));
     }
+
+    // An id is a name of the area without its extension: never a path.
+    private static bool IsId(string? id) => !string.IsNullOrWhiteSpace(id) && id.IndexOfAny(['/', '\\', '.', '*', '?']) < 0;
 
     private static string GetExtensionFromMimeType(string mimeType) =>
         mimeType.ToLowerInvariant() switch

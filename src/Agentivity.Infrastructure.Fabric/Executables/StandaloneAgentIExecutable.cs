@@ -48,6 +48,21 @@ public sealed class StandaloneAgentIExecutable : IExecutable
         // not record its run itself, so it is done here, as a team does for its members. The run of an agent started on its
         // own has no parent: whoever started it records it, and reports how it ends.
         var called = context.ParentRunId is not null ? _runRepository : null;
+        var input = args.TryGetValue("input", out var given) ? given?.ToString() ?? string.Empty : string.Empty;
+
+        // Called again after it ran: it has ended since (taken up on its own, from its run), and what it came to is given back,
+        // as a team or a workflow gives it. It is not run a second time.
+        if (called is not null && await called.FindAsync(context.RunId, ct).ConfigureAwait(false) is { } before && !ReferenceEquals(before, context))
+        {
+            if (before.Status == Agentivity.Domain.Run.RunStatus.Completed && before.Payload is { } kept && AgentProgress.FromRecord(kept).Content is { } answer)
+                return ExecutorResult.FromAnswer(answer, _agentDefinition.Outputs);
+            if (before.Status == Agentivity.Domain.Run.RunStatus.Failed)
+                return ExecutorResult.Failed(before.Error ?? $"The agent '{_agentDefinition.Name}' failed.");
+        }
+
+        // Its run holds what it was started with: it can be taken up again on its own, from its run alone.
+        if (called is not null)
+            context.SetPayload("agent", new AgentProgress(input, null).ToRecord());
         await ChildRunLedger.RegisterAsync(called, context, ct).ConfigureAwait(false);
 
         ExecutorResult outcome;
@@ -67,6 +82,8 @@ public sealed class StandaloneAgentIExecutable : IExecutable
         }
 
         await ChildRunLedger.SetOutcomeAsync(called, context.RunId, outcome, ct).ConfigureAwait(false);
+        if (outcome.Status == ExecutableStatus.Completed)
+            await AgentProgressWriter.SetPayloadAsync(called, context.RunId, input, outcome.Content, ct).ConfigureAwait(false);
         return outcome;
     }
 

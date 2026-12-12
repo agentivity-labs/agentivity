@@ -64,7 +64,11 @@ public sealed class CoreIfNode : ControlFlowNode
         // Structured conditions take priority when they have rows; otherwise fall back to the
         // legacy scalar `condition` field, unchanged — keeps existing saved workflows working.
         ConditionGroup conditionGroup = ConditionGroup.Parse(args.GetJsonElement("conditions"));
-        bool condition = conditionGroup.Rows.Count > 0 ? ConditionEvaluator.Evaluate(conditionGroup) : ConditionValueCoercion.ToBoolean(args.GetRaw("condition"));
+        object? given = args.GetRaw("condition");
+        // A condition written and read as nothing (a field the step before does not give) is not false: the step says so and stops.
+        if (conditionGroup.Rows.Count == 0 && given is null && config.Node.GetParameter("condition") is { ValueKind: System.Text.Json.JsonValueKind.String } written && written.GetString() is { Length: > 0 } text && text.Contains("{{", StringComparison.Ordinal))
+            throw new InvalidOperationException($"If '{config.Node.Id}': its condition {text.Trim()} gave no value (the step it reads did not give that field). Read a field that step gives, or test it in a row of conditions (is_empty, is_true…).");
+        bool condition = conditionGroup.Rows.Count > 0 ? ConditionEvaluator.Evaluate(conditionGroup) : ConditionValueCoercion.ToBoolean(given);
 
         // Get optional labels for logging
         string trueBranchLabel = args.GetText("true_branch_label") ?? "True";

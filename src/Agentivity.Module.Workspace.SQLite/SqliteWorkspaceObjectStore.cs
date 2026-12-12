@@ -34,7 +34,8 @@ public sealed class SqliteWorkspaceObjectStore : IWorkspaceObjectStore
     /// The object types of the domain, and how to tell them apart: a domain the Json.Advanced module kept (without the types) is
     /// taken over only with them.
     /// </param>
-    public SqliteWorkspaceObjectStore(string databasePath, string domain, ILogger<SqliteWorkspaceObjectStore> logger, string? takeOverFrom = null, WorkspaceDomainTypes? types = null)
+    /// <param name="takenOverAs">What the take-over is known by, when the domain is not named after its place.</param>
+    public SqliteWorkspaceObjectStore(string databasePath, string domain, ILogger<SqliteWorkspaceObjectStore> logger, string? takeOverFrom = null, WorkspaceDomainTypes? types = null, string? takenOverAs = null)
     {
         _types = types;
         _spaced = types?.SpaceScoped == true;
@@ -46,7 +47,7 @@ public sealed class SqliteWorkspaceObjectStore : IWorkspaceObjectStore
         if (!string.IsNullOrWhiteSpace(takeOverFrom))
         {
             var from = Path.GetFullPath(takeOverFrom);
-            _takeOver = new SqliteTakeOver(_databasePath, $"workspace:{_domain}", from, (connection, transaction) => TakeOverJsonAsync(from, connection, transaction), logger);
+            _takeOver = new SqliteTakeOver(_databasePath, $"workspace:{takenOverAs?.Trim().ToLowerInvariant() ?? _domain}", from, (connection, transaction) => TakeOverJsonAsync(from, connection, transaction), logger);
         }
     }
 

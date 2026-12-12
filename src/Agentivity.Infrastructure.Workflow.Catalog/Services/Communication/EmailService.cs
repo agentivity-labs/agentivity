@@ -15,7 +15,7 @@ namespace Agentivity.Infrastructure.Workflow.Catalog.Services.Communication;
 /// <summary>An e-mail to send. Addresses are written as people write them: separated by commas, semicolons or line breaks.</summary>
 /// <param name="InReplyTo">The Message-ID of the e-mail this one answers: mail programs then show both in one conversation.</param>
 /// <param name="References">The Message-IDs of the conversation so far, oldest first (the answered e-mail's own references, then its id).</param>
-public sealed record OutgoingEmail(string To, string Subject, string Body, bool IsHtml = false, string? Cc = null, string? Bcc = null, string? ReplyTo = null, string? InReplyTo = null, IReadOnlyList<string>? References = null);
+public sealed record OutgoingEmail(string To, string Subject, string Body, bool IsHtml = false, string? Cc = null, string? Bcc = null, string? ReplyTo = null, string? InReplyTo = null, IReadOnlyList<string>? References = null, IReadOnlyList<EmailAttachment>? Attachments = null);
 
 /// <summary>What narrows a reading of a mailbox. Everything left out does not filter.</summary>
 public sealed record EmailQuery(bool UnreadOnly = false, string? From = null, string? SubjectContains = null, string? TextContains = null, DateTimeOffset? Since = null, int Limit = 20);
@@ -109,7 +109,7 @@ public sealed class EmailService : IEmailSender, IEmailInbox
         ArgumentException.ThrowIfNullOrWhiteSpace(email.Subject, "subject");
 
         Credentials credentials = await RequireCredentialsAsync(credentialsId, cancellationToken).ConfigureAwait(false);
-        string host = RequireField(credentials, "host", "SMTP");
+        string host = EmailMapping.HostOf(RequireField(credentials, "host", "SMTP"));
         string fromEmail = RequireField(credentials, "from_email", "SMTP");
         int port = Port(credentials, 587);
 
@@ -331,7 +331,7 @@ public sealed class EmailService : IEmailSender, IEmailInbox
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(credentialsId);
         Credentials credentials = await RequireCredentialsAsync(credentialsId, cancellationToken).ConfigureAwait(false);
-        string host = RequireField(credentials, "host", "IMAP");
+        string host = EmailMapping.HostOf(RequireField(credentials, "host", "IMAP"));
         string username = RequireField(credentials, "username", "IMAP");
         int port = Port(credentials, 993);
 
@@ -429,7 +429,28 @@ public static class EmailMapping
         AddAddresses(message.ReplyTo, email.ReplyTo, "reply-to address");
 
         message.Subject = email.Subject;
-        message.Body = new TextPart(email.IsHtml ? "html" : "plain") { Text = email.Body ?? string.Empty };
+        var text = new TextPart(email.IsHtml ? "html" : "plain") { Text = email.Body ?? string.Empty };
+        if (email.Attachments is { Count: > 0 } attachments)
+        {
+            // The text, then each file, as mail programs show them.
+            var mixed = new Multipart("mixed") { text };
+            foreach (var attachment in attachments)
+            {
+                mixed.Add(new MimePart(ContentType.Parse(attachment.MimeType))
+                {
+                    Content = new MimeContent(new MemoryStream(attachment.Bytes)),
+                    ContentDisposition = new ContentDisposition(ContentDisposition.Attachment),
+                    ContentTransferEncoding = ContentEncoding.Base64,
+                    FileName = attachment.Name,
+                });
+            }
+
+            message.Body = mixed;
+        }
+        else
+        {
+            message.Body = text;
+        }
 
         if (NormalizeMessageId(email.InReplyTo) is { } answered)
         {
@@ -463,6 +484,24 @@ public static class EmailMapping
 
             list.Add(parsed);
         }
+    }
+
+    /// <summary>
+    /// The name of the mail server as written in a connection, without what a person may add to it: a scheme (smtp://, imaps://),
+    /// a path, a port (the connection has its own). Found on a real connection: smtp://ex4.mail.ovh.net could not be reached.
+    /// </summary>
+    public static string HostOf(string written)
+    {
+        var host = written.Trim();
+        var scheme = host.IndexOf("://", StringComparison.Ordinal);
+        if (scheme >= 0)
+            host = host[(scheme + 3)..];
+        var end = host.IndexOfAny(['/', '?', '#']);
+        if (end >= 0)
+            host = host[..end];
+        if (host.Count(c => c == ':') == 1)
+            host = host[..host.IndexOf(':')];
+        return host.Trim();
     }
 
     /// <summary>A Message-ID as the headers carry it: without the angle brackets.</summary>
@@ -598,14 +637,15 @@ public static class EmailMapping
     private static string Tidy(string text) => string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     /// <summary>How an answer to <paramref name="original"/> is addressed and titled, the way mail programs do it.</summary>
-    public static OutgoingEmail ReplyTo(EmailMessage original, string body, bool isHtml = false) =>
+    public static OutgoingEmail ReplyTo(EmailMessage original, string body, bool isHtml = false, IReadOnlyList<EmailAttachment>? attachments = null) =>
         new(
             To: string.IsNullOrWhiteSpace(original.ReplyTo) ? original.From : original.ReplyTo,
             Subject: original.Subject.TrimStart().StartsWith("Re:", StringComparison.OrdinalIgnoreCase) ? original.Subject : $"Re: {original.Subject}",
             Body: body,
             IsHtml: isHtml,
             InReplyTo: original.MessageId,
-            References: original.References
+            References: original.References,
+            Attachments: attachments
         );
 
     /// <summary>An e-mail as the nodes and the agent tools hand it over: plain names, dates in ISO 8601.</summary>

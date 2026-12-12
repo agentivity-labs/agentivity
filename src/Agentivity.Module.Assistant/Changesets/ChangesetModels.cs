@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace Agentivity.Module.Assistant.Changesets;
 
@@ -9,7 +10,19 @@ public static class EntityKinds
     public const string Agent = "agent";
     public const string Team = "team";
 
+    /// <summary>A Data Table: its columns, saved as a table of the workspace before what reads it.</summary>
+    public const string DataTable = "datatable";
+
+    /// <summary>A schedule: an agent, a team or a workflow started on a rhythm, made after what it starts (editions with Schedules).</summary>
+    public const string Schedule = "schedule";
+
+    /// <summary>A webhook: an address any site or application calls to start an agent, a team or a workflow, made after what it starts.</summary>
+    public const string Webhook = "webhook";
+
     public static bool IsKnown(string? kind) => kind is Workflow or Agent or Team;
+
+    /// <summary>What a solution uses or is started by, not a part of it: never its main entity, never a loose piece.</summary>
+    public static bool IsAsset(string? kind) => kind is DataTable or Schedule or Webhook;
 }
 
 /// <summary>What happened to an entity inside a changeset, relative to the saved workspace.</summary>
@@ -30,7 +43,7 @@ public sealed class Changeset
 
     public string Name { get; set; } = "";
 
-    /// <summary><c>open</c>, <c>saved</c> or <c>discarded</c>.</summary>
+    /// <summary><c>open</c>, or <c>saved</c> for one written before a save left the work open (it is opened again when spoken to).</summary>
     public string Status { get; set; } = "open";
 
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -45,6 +58,12 @@ public sealed class Changeset
 
     /// <summary>The main entity of the solution, once there is one. It receives the <c>solution</c> tag when saved.</summary>
     public string? RootEntityId { get; set; }
+
+    /// <summary>The kind of the main entity once it is saved, for its editor to be opened by it.</summary>
+    public string? RootKind { get; set; }
+
+    /// <summary>When the work was last written to the workspace: the conversation goes on from what was saved.</summary>
+    public DateTimeOffset? SavedAt { get; set; }
 
     /// <summary>The folder of the agentic library new agents and teams are saved into, when the person chose one.</summary>
     public string? FolderId { get; set; }
@@ -62,6 +81,9 @@ public sealed class Changeset
     /// instead of the two folder ids above.
     /// </summary>
     public List<string>? DestinationPath { get; set; }
+
+    /// <summary>Whether the last thing said came from an outside assistant over MCP: what is asked is answered there, not in the Studio.</summary>
+    public bool Remote { get; set; }
 
     /// <summary>
     /// The model connection the agents and teams built here use. It is the person's choice and is independent of the model the
@@ -111,6 +133,10 @@ public sealed class ChangesetEntity
     /// <summary>The whole entity as JSON, in the same shape the API stores. Empty for a deleted entity.</summary>
     public JsonObject Draft { get; set; } = new();
 
+    /// <summary>False for what was only opened and never touched: saving writes nothing of it.</summary>
+    [JsonIgnore]
+    public bool IsChanged => State != EntityStates.Modified || BaseFingerprint is null || Fingerprint.Of(Draft) != BaseFingerprint;
+
     /// <summary>For a modified or deleted entity: a fingerprint of the saved version this draft started from.</summary>
     public string? BaseFingerprint { get; set; }
 
@@ -127,6 +153,17 @@ public sealed class ChangesetEntity
 }
 
 /// <summary>One message of the conversation, kept in plain words. The tool exchanges of a turn are not kept, only a short account of the work.</summary>
+/// <summary>One step of a turn: what came of it, and whether it went through.</summary>
+public sealed class ConversationStep
+{
+    public string Label { get; set; } = "";
+
+    public bool Ok { get; set; } = true;
+
+    /// <summary>For a step that failed or found problems: the reason in full, to look into it.</summary>
+    public string? Detail { get; set; }
+}
+
 public sealed class ConversationMessage
 {
     /// <summary><c>user</c> or <c>assistant</c>.</summary>
@@ -138,6 +175,9 @@ public sealed class ConversationMessage
 
     /// <summary>For an assistant message: what it did before answering, one plain line each.</summary>
     public List<string> Work { get; set; } = [];
+
+    /// <summary>For an assistant message: every step of the turn as the person saw it, the ones that failed too.</summary>
+    public List<ConversationStep> Steps { get; set; } = [];
 
     /// <summary>For an assistant message that ends on a question: the choices offered, if any.</summary>
     public List<string> Options { get; set; } = [];
@@ -215,6 +255,9 @@ public sealed class AssistantPlan
     /// <summary>What only the person can provide (an account, a key, a decision).</summary>
     public List<string> Needs { get; set; } = [];
 
+    /// <summary>What exists and the plan removes or replaces, one line each: stated apart, for the person to agree to it knowingly.</summary>
+    public List<string> Removes { get; set; } = [];
+
     /// <summary>A name proposed for the solution.</summary>
     public string? Name { get; set; }
 
@@ -223,6 +266,18 @@ public sealed class AssistantPlan
     /// assistant says it is done: a plan for a team is not done with four agents and no team.
     /// </summary>
     public List<PlannedEntity> Builds { get; set; } = [];
+
+    /// <summary>
+    /// The design, as the planner states it: every requirement of the request, each with how it is met (or that it is not), and in
+    /// whose area. Empty for a plan stated without the planner.
+    /// </summary>
+    public List<PlanRequirement> Requirements { get; set; } = [];
+
+    /// <summary>The areas of work of the design, each with its one owner: what the person validates before anything is built.</summary>
+    public List<PlanArea> Areas { get; set; } = [];
+
+    /// <summary>What starts the work, one line each: "A webhook from the website form starts Claire's assistant".</summary>
+    public List<string> Starts { get; set; } = [];
 
     public DateTimeOffset At { get; set; } = DateTimeOffset.UtcNow;
 
@@ -243,6 +298,56 @@ public sealed class AssistantPlan
     /// revised plan starts unconfirmed again.
     /// </summary>
     public bool Confirmed { get; set; }
+}
+
+/// <summary>A requirement of the request, in the person's words, and how the design meets it.</summary>
+public sealed class PlanRequirement
+{
+    /// <summary>The requirement, in the person's words.</summary>
+    public string Line { get; set; } = "";
+
+    /// <summary>How it is met, or, when it is not, why and what would meet it.</summary>
+    public string Answer { get; set; } = "";
+
+    /// <summary>False when the design does not meet it: the person is asked, it is never dropped without a word.</summary>
+    public bool Met { get; set; } = true;
+
+    /// <summary>The area that meets it.</summary>
+    public string? Area { get; set; }
+}
+
+/// <summary>An area of work of the design and its one owner, as the person sees it on its card.</summary>
+public sealed class PlanArea
+{
+    /// <summary>The area, in business words: "Staff schedule".</summary>
+    public string Name { get; set; } = "";
+
+    /// <summary>The name of its owner: the agent, team or workflow that does it.</summary>
+    public string Owner { get; set; } = "";
+
+    /// <summary>agent, team, workflow, or manager (the one that orchestrates a team and owns no business area of its own).</summary>
+    public string Kind { get; set; } = "agent";
+
+    /// <summary>Its field of activity: what it does there, from start to end. Never its cases one by one, never what it does not do.</summary>
+    public string Responsibility { get; set; } = "";
+
+    /// <summary>The person it asks, and through which channel; null when it asks no one.</summary>
+    public string? Asks { get; set; }
+
+    /// <summary>What it reads (tables, knowledge, applications).</summary>
+    public List<string> Reads { get; set; } = [];
+
+    /// <summary>What it changes or sends: only its owner changes a thing.</summary>
+    public List<string> Changes { get; set; } = [];
+
+    /// <summary>Where the area ends: what it receives, what it produces and for whom, what is done elsewhere and by whom.</summary>
+    public string? Edge { get; set; }
+
+    /// <summary>The team it is a member of, if it is one.</summary>
+    public string? Team { get; set; }
+
+    /// <summary>For a workflow: why it is a workflow (fixed steps, a start, a check), and why it is large when it is.</summary>
+    public string? Why { get; set; }
 }
 
 /// <summary>One thing a plan says will be built: <c>workflow</c>, <c>agent</c> or <c>team</c>, and its name.</summary>

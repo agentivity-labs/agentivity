@@ -40,6 +40,9 @@ public sealed class RunRepository : AbstractRepository<RunContext, RunRecord>
         _logger = logger;
     }
 
+    protected override void PersistFailed(RunContext entity, Exception error) =>
+        _logger?.LogError(error, "The record of run {RunId} could not be written: it may say {Status} no longer", entity.RunId, entity.Status);
+
     /// <summary>
     /// Direct children of <paramref name="parentRunId"/> — durable records merged with any
     /// currently-live context (memory wins on overlap), newest first.

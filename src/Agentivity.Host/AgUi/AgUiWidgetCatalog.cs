@@ -30,6 +30,13 @@ public static class AgUiWidgetCatalog
                 new("MetricCard", "data", "Single KPI metric card with label and value — use to highlight one key number, optionally with its trend", MetricCardSchema),
                 new("StatGrid", "data", "Grid of multiple stat cells — use to show several key figures together at a glance", StatGridSchema),
                 new("KeyValue", "data", "Simple key-value property list — use for the details of one item (a record, an order, a profile)", KeyValueSchema),
+                new(
+                    "Table",
+                    "data",
+                    "Table of rows compared on the same columns — use for any list of items with a few properties each (e-mails, orders, candidates, tasks), never a Markdown table in the text. Columns are typed (text, number, date, link, status, progress); a row may open onto a detail and belong to a group. With `actions` (on the table or on rows) each row gets buttons and the table asks: send it with mode 'ask', and the answer is the action and the row chosen; without actions it only shows",
+                    TableSchema,
+                    WaitsWhenSet: "actions"
+                ),
                 // Code
                 new("CodeBlock", "code", "Syntax-highlighted code block — use to show code, a query or a configuration to copy", CodeBlockSchema),
                 new("JsonViewer", "code", "Collapsible JSON tree viewer — use to inspect structured data that has no better layout", JsonViewerSchema),
@@ -44,12 +51,12 @@ public static class AgUiWidgetCatalog
                 new("ImageGallery", "media", "Grid of pictures with captions and links — use to show products, places or any visual results; copy picture addresses from the source, never invent them", ImageGallerySchema),
                 // Interaction
                 new("QuestionForm", "interaction", "Multi-question form with labeled text fields — use when asking several questions at once", QuestionFormSchema, RequiresHumanResponse: true),
-                new("ChoiceCard", "interaction", "Single or multi-select option list — use for categorisation or type selection", ChoiceCardSchema, RequiresHumanResponse: true),
+                new("ChoiceCard", "interaction", "Single or multi-select option list — use for categorisation or type selection. Set `multiple: true` whenever the person may name more than one: a question in the plural (\"which flags do you want to raise?\", \"which of these apply?\") is never single-select. With `multiple: false` the person can tick exactly one option and a second tick replaces the first, so a plural question asked that way cannot be answered at all", ChoiceCardSchema, RequiresHumanResponse: true),
                 new("ConfirmCard", "interaction", "Confirm / cancel card with optional context block — use before irreversible actions", ConfirmCardSchema, RequiresHumanResponse: true),
                 new("RatingCard", "interaction", "Star or numbered scale rating — use to collect satisfaction or quality feedback", RatingCardSchema, RequiresHumanResponse: true),
                 new("DatePickerCard", "interaction", "Date or date-range picker — use to collect scheduling or delivery dates", DatePickerCardSchema, RequiresHumanResponse: true),
                 new("SummaryCard", "interaction", "Structured recap with key-value sections — use before a confirmation step to show what is about to happen, no submit", SummaryCardSchema, RequiresHumanResponse: false),
-                new("SourceInput", "interaction", "Document intake — the human uploads a file, gives a link, or pastes text. The widget only collects: the reply is a small JSON envelope {kind:'file', fileId, name} | {kind:'url', url} | {kind:'text', content}, to be read by the workflow (extract a file by fileId, scrape a url, or use the text as is) — use to ask for a CV, contract, report or any source material", SourceInputSchema, RequiresHumanResponse: true),
+                new("SourceInput", "interaction", "Document intake — the human uploads a file, gives a link, or pastes text. The reply is one value, 'source', of the type of what was given: a photo is an image (you are shown it), a document a file (you are given its text), a link or a pasted text a text — use to ask for a CV, contract, report, photos or any source material", SourceInputSchema, RequiresHumanResponse: true),
             ]
         );
 
@@ -247,6 +254,63 @@ public static class AgUiWidgetCatalog
         }
         """;
 
+    private const string TableSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "title": { "type": "string" },
+            "caption": { "type": "string", "description": "One line under the title, e.g. what the table covers." },
+            "columns": {
+              "type": "array",
+              "minItems": 1,
+              "description": "The columns, in display order. Each row gives one cell per column, in the same order.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": { "type": "string" },
+                  "type": { "type": "string", "enum": ["text", "number", "date", "link", "status", "progress"], "description": "How the cells are drawn and sorted. text (default): a text. number: a number, aligned right. date: an ISO date or date-time. link: {\"label\", \"href\"} or an address. status: {\"label\", \"tone\"}, a colored badge. progress: a number from 0 to 100, a small bar." },
+                  "align": { "type": "string", "enum": ["start", "center", "end"] },
+                  "sortable": { "type": "boolean", "description": "The person can sort the rows by this column. Defaults to true." }
+                },
+                "required": ["label"],
+                "additionalProperties": false
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string", "description": "Names the row in the answer to an action. Needed when the table has actions." },
+                  "cells": {
+                    "type": "array",
+                    "description": "One value per column, in the order of the columns: a text, a number, a status {\"label\", \"tone\": \"success\" | \"warning\" | \"danger\" | \"info\" | \"neutral\"}, a link {\"label\", \"href\"}, or a widget that only shows {\"widget\": {\"type\": a widget of this tool, \"props\": its fields}}.",
+                    "items": {}
+                  },
+                  "group": { "type": "string", "description": "The rows of a group are shown together under its name, in the order the groups first appear." },
+                  "detail": {
+                    "type": "object",
+                    "description": "What the row opens onto when it is clicked: a text in Markdown, or a widget that only shows.",
+                    "properties": {
+                      "text": { "type": "string" },
+                      "widget": { "type": "object", "properties": { "type": { "type": "string" }, "props": { "type": "object" } }, "required": ["type", "props"] }
+                    },
+                    "additionalProperties": false
+                  },
+                  "actions": { "type": "array", "description": "Buttons of this row only, in addition to the table's.", "items": { "type": "object", "properties": { "id": { "type": "string" }, "label": { "type": "string" }, "tone": { "type": "string", "enum": ["primary", "neutral", "danger"] } }, "required": ["id", "label"], "additionalProperties": false } }
+                },
+                "required": ["cells"],
+                "additionalProperties": false
+              }
+            },
+            "actions": { "type": "array", "description": "Buttons shown on every row. The answer is {\"action\": its id, \"row\": the row's id}.", "items": { "type": "object", "properties": { "id": { "type": "string" }, "label": { "type": "string" }, "tone": { "type": "string", "enum": ["primary", "neutral", "danger"] } }, "required": ["id", "label"], "additionalProperties": false } },
+            "emptyText": { "type": "string", "description": "What is shown when there is no row." }
+          },
+          "required": ["title", "columns", "rows"],
+          "additionalProperties": false
+        }
+        """;
+
     private const string CodeBlockSchema = """
         {
           "type": "object",
@@ -361,7 +425,8 @@ public static class AgUiWidgetCatalog
                   "label": { "type": "string", "description": "The question text shown above the field." },
                   "hint": { "type": "string" },
                   "required": { "type": "boolean" },
-                  "type": { "type": "string", "enum": ["text", "date", "number", "boolean"], "description": "The field this question renders as. Default 'text' (a free-text box). Use 'date' for ANY question about a date — a native date picker, never free text; 'number' for a quantity, an age, a count; 'boolean' for a yes/no question (rendered as two buttons)." }
+                  "type": { "type": "string", "enum": ["text", "multiline", "date", "number", "boolean", "choice", "file", "files", "image", "images"], "description": "The field this question renders as, and the type of the value it gives back. Default 'text' (a free-text box). Use 'multiline' for a longer free answer; 'date' for ANY question about a date — a native date picker, never free text; 'number' for a quantity, an age, a count; 'boolean' for a yes/no question (rendered as two buttons); 'choice' for one answer among `options`; 'image' or 'images' for one or several photos (you are shown them); 'file' or 'files' for one or several documents (you are given their text)." },
+                  "options": { "type": "array", "items": { "type": "string" }, "description": "The answers to choose from, for a 'choice' question." }
                 },
                 "required": ["id", "label"],
                 "additionalProperties": false
@@ -380,7 +445,7 @@ public static class AgUiWidgetCatalog
           "properties": {
             "title": { "type": "string" },
             "question": { "type": "string" },
-            "multiple": { "type": "boolean", "description": "Whether the human may select more than one option." },
+            "multiple": { "type": "boolean", "description": "Whether the human may select more than one option. True as soon as your question allows more than one answer; false means exactly one, and a second tick replaces the first." },
             "options": {
               "type": "array",
               "minItems": 1,
@@ -461,7 +526,7 @@ public static class AgUiWidgetCatalog
               "items": { "type": "string", "enum": ["upload", "url", "paste"] },
               "description": "Which ways to provide it, in tab order. Default: all three."
             },
-            "accept": { "type": "string", "description": "Comma-separated file extensions accepted for uploads. Default '.pdf,.docx,.txt,.md'." },
+            "accept": { "type": "string", "description": "Comma-separated file extensions accepted for uploads. Default '.pdf,.docx,.txt,.md'; add '.jpg,.jpeg,.png' for photos." },
             "maxSizeMb": { "type": "number", "description": "Largest accepted upload, in MB. Default 2 (the platform's own limit still applies)." },
             "placeholder": { "type": "string" },
             "submitLabel": { "type": "string" }

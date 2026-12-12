@@ -7,7 +7,7 @@ namespace Agentivity.Domain.Run;
 /// Consumed exclusively by the Inspector panel in the UI — not a run status API.
 /// Fetched on demand via GET /api/v1/runs/{runId}/inspector after sync_required SSE events.
 /// </summary>
-public sealed record RunInspectorSnapshot(Guid RunId, string EntityKind, RunStatus Status, IReadOnlyList<RunStepSnapshot> Steps, IReadOnlyList<RunStepTransitionSnapshot> Handoffs, IReadOnlyList<string> Logs, IReadOnlyList<string> Errors, string? TranscriptSummary = null, IReadOnlyList<RunStepCallSnapshot>? CallSequence = null)
+public sealed record RunInspectorSnapshot(Guid RunId, string EntityKind, RunStatus Status, IReadOnlyList<RunStepSnapshot> Steps, IReadOnlyList<RunStepTransitionSnapshot> Handoffs, IReadOnlyList<string> Logs, IReadOnlyList<string> Errors, string? TranscriptSummary = null, IReadOnlyList<RunStepCallSnapshot>? CallSequence = null, bool JobFinished = false)
 {
     public static RunInspectorSnapshot Empty(Guid runId, string entityKind) => new(runId, entityKind, RunStatus.Pending, [], [], [], []);
 }
@@ -24,9 +24,11 @@ public sealed record RunInspectorSnapshot(Guid RunId, string EntityKind, RunStat
 /// have this repeat-call shape. <see cref="Content"/> is this specific call's own output (null for
 /// the synthetic "still running"/"waiting for input" entry appended for whatever's currently
 /// active) — lets the UI show the right instance's data instead of falling back to
-/// <see cref="RunStepSnapshot.Outputs"/>, which only ever holds the position's latest call.
+/// <see cref="RunStepSnapshot.Outputs"/>, which only ever holds the position's latest call. <see cref="Input"/> is what this call
+/// received (the team's goal on a manager's first call, its teammates' reports on the next), where the position's
+/// <see cref="RunStepSnapshot.Inputs"/> keeps only the latest.
 /// </summary>
-public sealed record RunStepCallSnapshot(string TaskId, string AgentTopologyPositionId, RunStatus Status, DateTimeOffset? OccurredAt, string? Content = null);
+public sealed record RunStepCallSnapshot(string TaskId, string AgentTopologyPositionId, RunStatus Status, DateTimeOffset? OccurredAt, string? Content = null, string? Input = null);
 
 /// <summary>
 /// Snapshot of a single execution step: a workflow node, a standalone agent, or a team member agent.
@@ -44,7 +46,9 @@ public sealed record RunStepSnapshot(
     string? AgentTopologyPositionId = null,
     string? MemberEntityId = null,
     string? MemberEntityKind = null,
-    DebugTraceItem? Trace = null
+    DebugTraceItem? Trace = null,
+    /// <summary>What a team member is about to do, in a few words for a customer, when its manager said it as it dispatched it.</summary>
+    string? Activity = null
 );
 
 /// <summary>

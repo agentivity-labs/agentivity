@@ -66,14 +66,19 @@ public sealed class AgentGuardrailNode : ResourceNode, IAgentGuardrailSource
         }
 
         string? guardrailId = binding.GetString("guardrail_id");
+        var action = ParseAction(binding.GetString("action"));
+        // A rewrite with nothing to put in place takes the match out. The field reads an empty box as no value at all, so a
+        // guardrail set up to remove something — the commonest one there is, stripping the backticks out of an answer — arrived
+        // here with no replacement and was passed over in silence.
+        var replacementText = binding.GetString("replacement_text") ?? (action == AgentGuardrailAction.Rewrite ? string.Empty : null);
         return new AgentGuardrailDefinition(
             GuardrailId: string.IsNullOrWhiteSpace(guardrailId) ? binding.SourceNode.Id : guardrailId.Trim(),
             Stage: ParseStage(binding.GetString("stage")),
-            Action: ParseAction(binding.GetString("action")),
+            Action: action,
             Priority: binding.GetInt("priority") ?? 1000,
             MatchText: matchText,
             Message: binding.GetString("message")?.Trim() ?? string.Empty,
-            ReplacementText: binding.GetString("replacement_text"),
+            ReplacementText: replacementText,
             IgnoreCase: binding.GetBool("ignore_case") ?? true
         );
     }

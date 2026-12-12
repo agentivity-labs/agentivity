@@ -21,5 +21,8 @@ public sealed class UploadCacheOptions
     public int CleanupIntervalMinutes { get; set; } = 60;
 
     /// <summary>Largest accepted upload, in megabytes.</summary>
-    public int MaxFileSizeMb { get; set; } = 10;
+    public int MaxFileSizeMb { get; set; } = 25;
+
+    /// <summary>The most files one request uploads at once (a message with its photos).</summary>
+    public int MaxFilesPerRequest { get; set; } = 20;
 }

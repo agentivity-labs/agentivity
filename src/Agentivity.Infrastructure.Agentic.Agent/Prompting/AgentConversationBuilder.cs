@@ -46,6 +46,10 @@ public static class AgentConversationBuilder
             systemSections.Add(executionPolicyPrompt);
         }
 
+        // Everything above is the same on every call of this agent; what follows changes between calls (in a team, at every
+        // turn): the provider's prompt cache keeps the first part apart, see LlmChatMessage.StablePrefixLength.
+        var stableSections = systemSections.Count;
+
         if (!string.IsNullOrWhiteSpace(agentWorkspacePrompt))
         {
             systemSections.Add(BuildAgentWorkspaceContent(agentWorkspacePrompt));
@@ -61,7 +65,8 @@ public static class AgentConversationBuilder
             systemSections.Add($"Summary of the conversation so far (before the messages shown below):\n{sessionSummary}\n\nTreat this as compressed history from earlier turns — your own and, for a team member, any other team member's.");
         }
 
-        messages.Add(new LlmChatMessage("system", string.Join("\n\n", systemSections)));
+        var stablePart = string.Join("\n\n", systemSections.Take(stableSections));
+        messages.Add(new LlmChatMessage("system", string.Join("\n\n", systemSections), StablePrefixLength: systemSections.Count > stableSections ? stablePart.Length : null));
 
         if (restoredMessages.Count > 0)
         {

@@ -21,7 +21,12 @@ namespace Agentivity.Infrastructure.AgUi;
 /// <c>__onSubmit</c>) — invoking it as a tool call implies pausing the run for a human reply.
 /// <c>false</c> for display-only widgets (e.g. <c>SummaryCard</c>, charts).
 /// </param>
-public sealed record AgUiWidgetDescriptor(string TypeKey, string Category, string Description, string ParametersSchema, bool RequiresHumanResponse = false);
+/// <param name="WaitsWhenSet">
+/// The field that makes a display widget ask, once it holds something (a <c>Table</c> with <c>actions</c>): sent with it, the
+/// widget waits for the person's answer like a card that asks; sent without it, it only shows. Null for a widget that always
+/// asks or never does.
+/// </param>
+public sealed record AgUiWidgetDescriptor(string TypeKey, string Category, string Description, string ParametersSchema, bool RequiresHumanResponse = false, string? WaitsWhenSet = null);
 
 /// <summary>
 /// A named, versioned set of AG-UI widget types defined and maintained by the platform.

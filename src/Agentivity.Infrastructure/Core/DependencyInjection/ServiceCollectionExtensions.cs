@@ -35,6 +35,7 @@ public static class ServiceCollectionExtensions
             configuration.GetSection(ImageCacheOptions.SectionName).Get<ImageCacheOptions>()?.Directory ?? new ImageCacheOptions().Directory,
             configuration.GetSection(AudioCacheOptions.SectionName).Get<AudioCacheOptions>()?.Directory ?? new AudioCacheOptions().Directory,
             configuration.GetSection(UploadCacheOptions.SectionName).Get<UploadCacheOptions>()?.Directory ?? new UploadCacheOptions().Directory,
+            Agentivity.Infrastructure.Storage.Files.FileStores.FilesDirectory(configuration),
         ]);
         services.Configure<OpenAIImageOptions>(configuration.GetSection(OpenAIImageOptions.SectionName));
         services.Configure<ConfigurationOptions>(configuration.GetSection("Configuration"));
@@ -54,6 +55,8 @@ public static class ServiceCollectionExtensions
         // Routing store/version-store — the only IWorkspaceObjectStore/IWorkspaceObjectVersionStore
         // registered in the app. Each domain module (Workflow, Agentic, PromptEngine, ...)
         // contributes its own IWorkspaceStoreContribution; these routers dispatch by object type.
+        // What changes in the libraries, said to the open pages as it happens (/api/v1/streams/workspace/changes).
+        services.TryAddSingleton<Agentivity.Infrastructure.Storage.Workspace.WorkspaceChanges>();
         services.TryAddSingleton<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceObjectStore, Agentivity.Infrastructure.Storage.Workspace.RoutingWorkspaceObjectStore>();
         services.TryAddSingleton<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceObjectVersionStore, Agentivity.Infrastructure.Storage.Workspace.RoutingWorkspaceObjectVersionStore>();
 
@@ -76,6 +79,8 @@ public static class ServiceCollectionExtensions
         // The HTTP client for the calls a step or an agent makes on the web: public addresses only (see PublicNetwork).
         services.AddHttpClient(Agentivity.Infrastructure.Web.PublicNetwork.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => Agentivity.Infrastructure.Web.PublicNetwork.CreateHandler());
         services.AddHttpClient(Agentivity.Infrastructure.Web.PublicNetwork.FollowingRedirectsHttpClientName).ConfigurePrimaryHttpMessageHandler(() => Agentivity.Infrastructure.Web.PublicNetwork.CreateHandler(followRedirects: true));
+
+        services.AddHttpClient(Agentivity.Infrastructure.Web.UnloggedHttpClient.Name).RemoveAllLoggers();
 
         // Ensure HttpClientFactory is available
         services.AddHttpClient();
@@ -116,6 +121,12 @@ public static class ServiceCollectionExtensions
             new KeyValueStores(sp.GetRequiredService<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceObjectStore>(), sp.GetRequiredService<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceObjectStore>(), StoresBefore(), sp.GetRequiredService<ILogger<KeyValueStores>>())
         );
 
+        // What each person has seen and done in the Studio (the welcome guide…): a domain of its own, beside the stores, never one of them.
+        services.AddSingleton<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceStoreContribution>(sp =>
+            new Agentivity.Infrastructure.Storage.Workspace.WorkspaceStoreContribution(Agentivity.Infrastructure.Experience.ExperienceStates.ObjectTypes, sp.GetRequiredService<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceProvisioner>().CreateStore(StoresDomain("experience"), new Agentivity.Infrastructure.Storage.Workspace.WorkspaceDomainTypes(Agentivity.Infrastructure.Experience.ExperienceStates.ObjectTypes)))
+        );
+        services.AddSingleton(sp => new Agentivity.Infrastructure.Experience.ExperienceStates(sp.GetRequiredService<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceObjectStore>()));
+
         // Credentials - ensure default path if not configured
         services.PostConfigure<CredentialsOptions>(options =>
         {
@@ -147,9 +158,21 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<CredentialsService>();
         services.AddSingleton<ILlmClientFactory, LlmClientFactory>();
         services.AddSingleton<LlmCredentialTester>();
+        services.AddSingleton<Agentivity.Infrastructure.Workflow.Services.CredentialsManagement.OAuth.OAuthConnections>(sp => new(sp.GetRequiredService<CredentialsService>(), sp.GetRequiredService<IHttpClientFactory>(), configuration));
         services.AddSingleton<IModerationService, OpenAiModerationService>();
 
         services.AddSingleton<Agentivity.Infrastructure.Workflow.Services.AppSettingsService>();
+
+        // The files of the workspace (uploads, images, audio): their folders on disk, or another store a module offers (Files:Store).
+        var mediaFolders = Agentivity.Infrastructure.Storage.Files.FileStores.DiskFolders(
+            configuration.GetSection(UploadCacheOptions.SectionName).Get<UploadCacheOptions>()?.Directory ?? new UploadCacheOptions().Directory,
+            configuration.GetSection(ImageCacheOptions.SectionName).Get<ImageCacheOptions>()?.Directory ?? new ImageCacheOptions().Directory,
+            configuration.GetSection(AudioCacheOptions.SectionName).Get<AudioCacheOptions>()?.Directory ?? new AudioCacheOptions().Directory,
+            Agentivity.Infrastructure.Storage.Files.FileStores.FilesDirectory(configuration));
+        services.TryAddSingleton(_ => Agentivity.Infrastructure.Storage.Files.FileStores.From(configuration, mediaFolders));
+        services.TryAddSingleton<Agentivity.Infrastructure.Storage.Files.IFileStore>(sp => sp.GetRequiredService<Agentivity.Infrastructure.Storage.Files.SwitchableFileStore>());
+        // The folders of the files on disk, for a module that takes them elsewhere.
+        services.TryAddSingleton(new Agentivity.Infrastructure.Storage.Files.MediaFolders(mediaFolders));
 
         // Image cache services - no timeout for download operations
         services.TryAddSingleton<IMediaResourceUrlResolver, LocalMediaResourceUrlResolver>();
@@ -168,6 +191,24 @@ public static class ServiceCollectionExtensions
         // Upload cache — files a person hands to a run; same GUID-name + retention cleanup, never served over HTTP.
         services.TryAddSingleton<UploadCacheService>();
         services.AddHostedService<UploadCacheCleanupService>();
+
+        // The files of the workspace, whatever they are (uploads, what the executions produce, the media): one record per file in a
+        // domain of its own, beside the stores, never one of them; the files produced go with their execution (WorkspaceFilesSweep).
+        services.AddSingleton<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceStoreContribution>(sp =>
+            new Agentivity.Infrastructure.Storage.Workspace.WorkspaceStoreContribution(Agentivity.Infrastructure.Storage.Files.WorkspaceFiles.ObjectTypes, sp.GetRequiredService<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceProvisioner>().CreateStore(StoresDomain("files"), new Agentivity.Infrastructure.Storage.Workspace.WorkspaceDomainTypes(Agentivity.Infrastructure.Storage.Files.WorkspaceFiles.ObjectTypes)))
+        );
+        services.AddSingleton(sp => new Agentivity.Infrastructure.Storage.Files.WorkspaceFiles(
+            sp.GetRequiredService<Agentivity.Infrastructure.Storage.Files.IFileStore>(),
+            sp.GetRequiredService<Agentivity.Infrastructure.Storage.Workspace.IWorkspaceObjectStore>(),
+            sp.GetService<IHttpClientFactory>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetService<ILogger<Agentivity.Infrastructure.Storage.Files.WorkspaceFiles>>(),
+            sp.GetRequiredService<UploadCacheService>().MaxFileSizeBytes,
+            // The workspace's own limit, read each time: changed in its settings, taken at once.
+            maxBytes: () => sp.GetRequiredService<UploadCacheService>().MaxFileSizeBytes));
+        // The settings of the files, taken as the instance starts (the workspace's limit).
+        services.AddHostedService<Agentivity.Infrastructure.Storage.Files.FileLimitAtStart>();
+        services.AddHostedService<Agentivity.Infrastructure.Storage.Files.WorkspaceFilesSweep>();
 
         // AI Image generation client - no timeout (managed internally via options)
         services

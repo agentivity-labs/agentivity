@@ -16,10 +16,11 @@ namespace Agentivity.Infrastructure.Interactions.Chat;
 /// All chat channel logic: thread resolution, message dispatch, HIL gate events,
 /// inbound resolution, AG-UI capabilities. Consumed by ChatChannelNode (thin shell).
 /// </summary>
-public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel, IAgentHumanLoopCapabilityProvider, IAgUiCapabilityProvider
+public sealed partial class ChatChannel : IInteractionChannel, IHumanInteractionChannel, IAgentHumanLoopCapabilityProvider, IAgUiCapabilityProvider
 {
     private static readonly HumanInteractionOperation[] SupportedOps = [HumanInteractionOperation.Send, HumanInteractionOperation.SendAndWait, HumanInteractionOperation.Receive, HumanInteractionOperation.Update, HumanInteractionOperation.Delete, HumanInteractionOperation.Search];
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions CardJson = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
 
     private readonly IInteractionThreadStore _store;
     private readonly IRunEventBus? _eventBus;
@@ -27,14 +28,15 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
     private readonly IAgUiWidgetBundleRegistry? _widgetBundleRegistry;
     private readonly ILogger? _logger;
 
-    public string ChannelType => "chat";
+    public string ChannelType { get; }
 
     private const string InteractToolName = "interact_with_human";
 
     private readonly IReadOnlyList<ChatChannelWidget> _availableWidgets;
 
-    public ChatChannel(IInteractionThreadStore store, IRunEventBus? eventBus = null, IExecutionRecordStore? executionStore = null, IReadOnlyList<ChatChannelWidget>? availableWidgets = null, IAgUiWidgetBundleRegistry? widgetBundleRegistry = null, ILogger? logger = null)
+    public ChatChannel(IInteractionThreadStore store, IRunEventBus? eventBus = null, IExecutionRecordStore? executionStore = null, IReadOnlyList<ChatChannelWidget>? availableWidgets = null, IAgUiWidgetBundleRegistry? widgetBundleRegistry = null, ILogger? logger = null, string channelType = "chat")
     {
+        ChannelType = channelType;
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _eventBus = eventBus;
         _executionStore = executionStore;
@@ -61,6 +63,8 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
         // to an agent that will never wait for one (mode is restricted to "send" below) would let it
         // render what looks like a question with no way for the human's answer to come back.
         var interactionWidgets = allowsAskMode ? ResolveInteractionWidgets(channel.Properties) : [];
+        // Widgets that only show something (a summary, a chart, pictures) ask nothing: any agent may put them in what it sends.
+        var displayWidgets = ResolveDisplayWidgets(channel.Properties);
 
         var description = allowsAskMode
             ? "Deliver content to the human in this chat, optionally waiting for their reply. Use 'ask' mode whenever you need an answer before continuing; use 'send' to just inform them and keep going."
@@ -71,7 +75,7 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
             AgentHumanLoopToolDefinitionJson.Create(
                 name: InteractToolName,
                 description: description,
-                inputSchema: BuildInteractToolSchema(interactionWidgets, allowsAskMode).ToJsonString(JsonOpts),
+                inputSchema: BuildInteractToolSchema(interactionWidgets, displayWidgets, allowsAskMode).ToJsonString(JsonOpts),
                 interactionKind: InteractionKind.Input,
                 operation: HumanInteractionOperation.SendAndWait,
                 resultMode: AgentHumanLoopResultMode.FreeText,
@@ -81,7 +85,7 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
             ),
         };
 
-        return new AgentHumanLoopCapabilities(toolDefinitions, BuildSystemPromptLines(interactionWidgets, allowsAskMode));
+        return new AgentHumanLoopCapabilities(toolDefinitions, BuildSystemPromptLines(interactionWidgets, displayWidgets, allowsAskMode));
     }
 
     /// <summary>
@@ -102,10 +106,9 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
                 .SelectMany(bundle => bundle!.Widgets)
                 .Where(widget => widget.RequiresHumanResponse && !string.IsNullOrWhiteSpace(widget.ParametersSchema));
 
-        // Custom widgets are declared purely to be shown to a human and get a reply, so they're
-        // always treated as RequiresHumanResponse — there's no "send only" custom widget concept.
+        // The custom widgets that ask (waitAnswer: true); those that only show are display widgets.
         var customWidgets = GetCustomWidgets(binding)
-            .Where(definition => !string.IsNullOrWhiteSpace(definition.ParametersSchema))
+            .Where(definition => definition.WaitAnswer && !string.IsNullOrWhiteSpace(definition.ParametersSchema))
             .Select(definition => new AgUiWidgetDescriptor(definition.Name, "custom", definition.Description, definition.ParametersSchema!, RequiresHumanResponse: true));
 
         return bundleWidgets
@@ -115,11 +118,37 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
             .ToList();
     }
 
-    private static JsonObject BuildInteractToolSchema(IReadOnlyList<AgUiWidgetDescriptor> interactionWidgets, bool allowsAskMode = true)
+    /// <summary>
+    /// The widgets of the channel's bundles that only show something (<c>SummaryCard</c>, the charts, <c>ImageGallery</c>,
+    /// <c>StatusCard</c>…): blocks of <c>content</c> like a text, in "send" as in "ask". Left out of the schema, they could not be
+    /// sent wherever the model follows it strictly (strict tool use): a report asked as cards and charts came out as text only.
+    /// The channel's custom widgets that do not wait for an answer (no <c>waitAnswer</c>) are of them: a cover, a summary of the
+    /// app it was built for (found on a real run: a trip's cover sent without waiting was refused, then asked as a question).
+    /// </summary>
+    private IReadOnlyList<AgUiWidgetDescriptor> ResolveDisplayWidgets(IResourceBindingReader binding)
+    {
+        var bundleWidgets = _widgetBundleRegistry is null
+            ? []
+            : GetActiveBundleIds(binding)
+                .Select(id => _widgetBundleRegistry.GetById(id))
+                .Where(bundle => bundle is not null)
+                .SelectMany(bundle => bundle!.Widgets)
+                .Where(widget => !widget.RequiresHumanResponse && !string.IsNullOrWhiteSpace(widget.ParametersSchema));
+        var customWidgets = GetCustomWidgets(binding)
+            .Where(definition => !definition.WaitAnswer && !string.IsNullOrWhiteSpace(definition.ParametersSchema))
+            .Select(definition => new AgUiWidgetDescriptor(definition.Name, "custom", definition.Description, definition.ParametersSchema!, RequiresHumanResponse: false));
+        return bundleWidgets
+            .Concat(customWidgets)
+            .GroupBy(widget => widget.TypeKey, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .ToList();
+    }
+
+    private static JsonObject BuildInteractToolSchema(IReadOnlyList<AgUiWidgetDescriptor> interactionWidgets, IReadOnlyList<AgUiWidgetDescriptor> displayWidgets, bool allowsAskMode = true)
     {
         var contentVariants = new JsonArray { BuildTextBlockSchema() };
-        foreach (var widget in interactionWidgets)
-            contentVariants.Add(BuildWidgetBlockSchema(widget.TypeKey, widget.ParametersSchema!));
+        foreach (var widget in interactionWidgets.Concat(displayWidgets))
+            contentVariants.Add(BuildWidgetBlockSchema(widget.TypeKey, widget.ParametersSchema!, widget.RequiresHumanResponse, widget.WaitsWhenSet));
 
         var modeSchema = allowsAskMode
             ? new JsonObject
@@ -172,7 +201,7 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
     /// to what the Flutter widget expects) as one <c>oneOf</c> branch of a content block, adding
     /// only the discriminator <c>type</c> property — no other translation.
     /// </summary>
-    private static JsonObject BuildWidgetBlockSchema(string typeKey, string widgetSchemaJson)
+    private static JsonObject BuildWidgetBlockSchema(string typeKey, string widgetSchemaJson, bool requiresHumanResponse = false, string? waitsWhenSet = null)
     {
         var widgetSchema = JsonNode.Parse(widgetSchemaJson)!.AsObject();
         var properties = widgetSchema["properties"] is JsonObject existingProperties ? (JsonObject)existingProperties.DeepClone() : [];
@@ -183,16 +212,24 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
             foreach (var value in existingRequired)
                 required.Add(value?.DeepClone());
 
-        return new JsonObject
+        var block = new JsonObject
         {
             ["type"] = "object",
             ["properties"] = properties,
             ["required"] = required,
             ["additionalProperties"] = false,
         };
+
+        // Carried with the widget's own shape, so whoever reads this schema — the model, and the check that refuses a card sent
+        // without waiting — knows from one place that this one has a submit action.
+        if (requiresHumanResponse)
+            block[AgUiWidgetContentCheck.WaitsForTheAnswer] = true;
+        else if (waitsWhenSet is not null)
+            block[AgUiWidgetContentCheck.WaitsWhenSet] = waitsWhenSet;
+        return block;
     }
 
-    private IReadOnlyList<string> BuildSystemPromptLines(IReadOnlyList<AgUiWidgetDescriptor> interactionWidgets, bool allowsAskMode = true)
+    private IReadOnlyList<string> BuildSystemPromptLines(IReadOnlyList<AgUiWidgetDescriptor> interactionWidgets, IReadOnlyList<AgUiWidgetDescriptor> displayWidgets, bool allowsAskMode = true)
     {
         var lines = new List<string>
         {
@@ -227,7 +264,7 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
             lines.Add("  • Choosing between a small fixed set of named options (e.g. \"portable ou de bureau ?\") → use `ChoiceCard`.");
             lines.Add("  • Several distinct pieces of information needed at once → use `QuestionForm` with one entry per piece of information, not several sentences.");
             lines.Add("  • A rating, a date, or a recap before confirming → use `RatingCard`, `DatePickerCard`, or `SummaryCard` respectively.");
-            lines.Add("  • A document, file, web link or long pasted text (a CV, a contract, a report) → use `SourceInput`; the reply is a small JSON envelope (`{\"kind\":\"file\",\"fileId\":...}`, `{\"kind\":\"url\",\"url\":...}` or `{\"kind\":\"text\",\"content\":...}`) that you pass on unchanged, not prose.");
+            lines.Add("  • A document, a photo, a web link or a long pasted text (a CV, a contract, a report, photos of a place) → use `SourceInput`; the reply is the value given, of its own type: a photo is shown to you, a document is given to you with its text, a link or a text is a text.");
             lines.Add("A plain `text` block is only for framing/introducing the widget (e.g. a short \"Bonjour, précisons votre besoin :\") or for genuinely open-ended questions that no widget shape fits.");
             lines.Add("Example — WRONG: {\"type\":\"text\",\"text\":\"Voulez-vous aussi un clavier et une souris gaming ?\"}");
             lines.Add("Example — RIGHT: {\"type\":\"ConfirmCard\",\"title\":\"Accessoires\",\"message\":\"Voulez-vous aussi un clavier et une souris gaming ?\",\"confirmLabel\":\"Oui\",\"cancelLabel\":\"Non\"}");
@@ -241,7 +278,20 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
         // fixed catalog of every registered AG-UI widget, so without this filter the interaction
         // ones (QuestionForm, ChoiceCard, ConfirmCard, RatingCard, DatePickerCard) were being
         // printed twice in the same system prompt — once here, once above.
-        var interactionTypeKeys = interactionWidgets.Select(w => w.TypeKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (displayWidgets.Count > 0)
+        {
+            lines.Add(string.Empty);
+            lines.Add("Widgets that only show something (they ask nothing) are blocks of `content` too, in either mode — each block's exact fields are in the tool's schema. Use them to make what you send clearer and more structured:");
+            foreach (var w in displayWidgets)
+                lines.Add($"  • `{w.TypeKey}` — {w.Description}");
+            if (displayWidgets.Any(w => string.Equals(w.TypeKey, "Table", StringComparison.OrdinalIgnoreCase)))
+                lines.Add(allowsAskMode
+                    ? "Several items compared on the same columns (e-mails, orders, candidates, tasks) go into a `Table`, never into a Markdown table written in a `text` block. A `Table` with `actions` asks the person to pick one: send it with `mode: \"ask\"`."
+                    : "Several items compared on the same columns (e-mails, orders, candidates, tasks) go into a `Table`, never into a Markdown table written in a `text` block. Send it without `actions`: this agent does not wait for an answer.");
+        }
+
+        // The widgets of the bundles the channel does not use, if any, keep their listing below.
+        var interactionTypeKeys = interactionWidgets.Concat(displayWidgets).Select(w => w.TypeKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var visualOnlyWidgets = _availableWidgets.Where(w => !interactionTypeKeys.Contains(w.TypeKey)).ToList();
         if (visualOnlyWidgets.Count > 0)
         {
@@ -264,7 +314,9 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
         var thread = await ResolveThreadAsync(channel, request, cancellationToken).ConfigureAwait(false);
         var metadata = CreateBaseMetadata(channel, request, thread);
 
-        var blocks = TryGetContentBlocks(request);
+        var blocks = TryGetContentBlocks(request) ?? CardBlocksOf(request) ?? FormBlocksOf(request);
+        if (await FileBlocksAsync(request, cancellationToken).ConfigureAwait(false) is { } files)
+            blocks = WithFileBlocks(blocks ?? TextBlocks(BuildInteractionText(request)), files);
         Guid messageId;
         string messageText;
         if (blocks is not null)
@@ -323,7 +375,9 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
                 // so there is nothing to deduplicate against — storing here is the only place
                 // this content ever reaches the chat.
                 var messageId = Guid.NewGuid();
-                var blocks = TryGetContentBlocks(request);
+                var blocks = TryGetContentBlocks(request) ?? CardBlocksOf(request);
+                if (await FileBlocksAsync(request, cancellationToken).ConfigureAwait(false) is { } files)
+                    blocks = WithFileBlocks(blocks ?? TextBlocks(BuildOutboundText(request)), files);
                 Serilog.Log.Debug("[ChatDiag] ChatChannel.ExecuteAsync operation={Operation} blocksIsNull={BlocksIsNull} blocksCount={BlocksCount} messageLen={MessageLen} hasToolArgsMeta={HasToolArgsMeta}", request.Operation, blocks is null, blocks?.Count, request.Message?.Length, request.Metadata?.ContainsKey("human_review.tool_arguments_json"));
                 if (blocks is not null)
                 {
@@ -450,7 +504,7 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
 
     public ValueTask<InteractionResponse?> TryResolveInboundAsync(InteractionRequest request, InteractionChannelInboundMessage inboundMessage, CancellationToken cancellationToken = default)
     {
-        if (!string.Equals(inboundMessage.ChannelType, "chat", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(inboundMessage.ChannelType, ChannelType, StringComparison.OrdinalIgnoreCase))
             return ValueTask.FromResult<InteractionResponse?>(null);
 
         if (!TryGetThreadId(request, out var threadId))
@@ -471,6 +525,7 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
             ConversationId = threadId.ToString(),
             Channel = inboundMessage.ChannelType,
             RespondedBy = inboundMessage.ExternalUserName ?? inboundMessage.ExternalUserId,
+            // A message written in the conversation is a text: the values of a form come through the answer to its question.
             Data = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase),
             Metadata = new Dictionary<string, object?>(request.Metadata, StringComparer.OrdinalIgnoreCase),
             Messages =
@@ -570,11 +625,65 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
         }
 
         var description = entry.TryGetProperty("description", out var descriptionElement) && descriptionElement.ValueKind == JsonValueKind.String ? descriptionElement.GetString() : null;
-        widget = new AgUiCustomWidgetDefinition(name, description ?? string.Empty, schema.GetRawText());
+        var waitAnswer = entry.TryGetProperty("waitAnswer", out var waitElement) && waitElement.ValueKind == JsonValueKind.True;
+        widget = new AgUiCustomWidgetDefinition(name, description ?? string.Empty, schema.GetRawText(), waitAnswer);
         return true;
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    // The widgets that ask for an answer: the files are shown before them, so that one reads them before answering.
+    private static readonly HashSet<string> AnsweringWidgets = new(StringComparer.OrdinalIgnoreCase) { "QuestionForm", "ChoiceCard", "ConfirmCard", "RatingCard", "DatePickerCard" };
+
+    /// <summary>
+    /// The files a request shows (<see cref="Agentivity.Infrastructure.Interactions.InteractionFiles"/>), as blocks of the chat: its
+    /// images as a gallery, its documents as a list to open; read from the instance by the person signed in. Null when it has none.
+    /// </summary>
+    private static async Task<List<JsonElement>?> FileBlocksAsync(InteractionRequest request, CancellationToken cancellationToken)
+    {
+        var given = Agentivity.Infrastructure.Interactions.InteractionFiles.Of(request);
+        if (given.Count == 0)
+            return null;
+
+        var files = await Agentivity.Infrastructure.Interactions.InteractionFiles.ResolveAsync(given, cancellationToken).ConfigureAwait(false);
+        var images = files.Where(f => f.IsImage).ToList();
+        var documents = files.Where(f => !f.IsImage).ToList();
+        var blocks = new List<JsonElement>();
+        if (images.Count > 0)
+        {
+            blocks.Add(JsonSerializer.SerializeToElement(new
+            {
+                type = "ImageGallery",
+                title = images.Count == 1 ? "Photo" : $"Photos ({images.Count})",
+                images = images.Select(f => new { url = Agentivity.Infrastructure.Interactions.InteractionFiles.AddressOf(f), alt = f.Name ?? f.Id, caption = f.Name ?? f.Id, href = Agentivity.Infrastructure.Interactions.InteractionFiles.AddressOf(f) }),
+                columns = Math.Min(3, images.Count),
+            }));
+        }
+
+        if (documents.Count > 0)
+        {
+            blocks.Add(JsonSerializer.SerializeToElement(new
+            {
+                type = "FileList",
+                title = documents.Count == 1 ? "Document" : $"Documents ({documents.Count})",
+                files = documents.Select(f => new { id = f.Id, name = f.Name ?? f.Id, mimeType = f.MimeType ?? Agentivity.Domain.Arguments.FileRef.GuessMimeType(f.Name), sizeBytes = f.SizeBytes, url = Agentivity.Infrastructure.Interactions.InteractionFiles.AddressOf(f) }),
+            }));
+        }
+
+        return blocks;
+    }
+
+    // The blocks with the files put before the widget that asks for an answer (at the end when there is none).
+    private static List<JsonElement> WithFileBlocks(List<JsonElement> blocks, List<JsonElement> files)
+    {
+        var at = blocks.FindIndex(b => b.ValueKind == JsonValueKind.Object && b.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && AnsweringWidgets.Contains(type.GetString()!));
+        var result = new List<JsonElement>(blocks);
+        result.InsertRange(at < 0 ? result.Count : at, files);
+        return result;
+    }
+
+    private static List<JsonElement> TextBlocks(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? [] : [JsonSerializer.SerializeToElement(new { type = "text", text })];
 
     /// <summary>
     /// Extracts the <c>content</c> array from an <c>interact_with_human</c> tool call's raw
@@ -791,14 +900,120 @@ public sealed class ChatChannel : IInteractionChannel, IHumanInteractionChannel,
         return (authorId, authorName);
     }
 
-    private static Dictionary<string, object?> CreateMessageMetadata(InteractionRequest request) =>
-        new(StringComparer.OrdinalIgnoreCase)
+    private static Dictionary<string, object?> CreateMessageMetadata(InteractionRequest request)
+    {
+        var metadata = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["interaction.request_id"] = request.Id.ToString(),
             ["interaction.kind"] = request.Kind.ToString(),
             ["interaction.operation"] = request.Operation.ToString(),
-            ["interaction.awaiting_response"] = request.Operation is HumanInteractionOperation.SendAndWait or HumanInteractionOperation.Receive,
+            // A form waits for an answer whatever its operation says: the person fills it in.
+            ["interaction.awaiting_response"] = request.Operation is HumanInteractionOperation.SendAndWait or HumanInteractionOperation.Receive || request.Fields is { Count: > 0 },
         };
+
+        // A form asked in the chat: its fields go with the message, for the chat to show them in place of a free answer. The
+        // answer comes back with its values, each of its type (see InteractionResponse.Values).
+        if (request.Fields is { Count: > 0 } fields)
+            metadata[FormFieldsKey] = fields;
+        return metadata;
+    }
+
+    /// <summary>The fields of a form asked in the chat, on its message.</summary>
+    public const string FormFieldsKey = "interaction.fields";
+
+    /// <summary>
+    /// A form asked in the chat is shown as the chat's own form widget (QuestionForm), its fields its questions: no separate
+    /// form panel is needed. Null when the request has no fields.
+    /// </summary>
+    internal static List<JsonElement>? FormBlocksOf(InteractionRequest request)
+    {
+        if (request.Fields is not { Count: > 0 } fields)
+            return null;
+
+        var blocks = new List<JsonElement>();
+        if (!string.IsNullOrWhiteSpace(request.Description))
+            blocks.Add(JsonSerializer.SerializeToElement(new { type = "text", text = request.Description.Trim() }));
+        blocks.Add(
+            JsonSerializer.SerializeToElement(
+                new
+                {
+                    type = "QuestionForm",
+                    title = string.IsNullOrWhiteSpace(request.Title) ? "Questions" : request.Title,
+                    questions = fields.Select(f => new
+                    {
+                        id = f.Name,
+                        label = f.Label,
+                        hint = f.Hint,
+                        required = f.Required,
+                        type = f.Type switch
+                        {
+                            InteractionFieldType.Number => "number",
+                            InteractionFieldType.Boolean => "boolean",
+                            InteractionFieldType.Date => "date",
+                            InteractionFieldType.Choice => "choice",
+                            InteractionFieldType.MultilineText => "multiline",
+                            // A real picker: the files are uploaded, the answer gives them as files, or as images.
+                            InteractionFieldType.File => "file",
+                            InteractionFieldType.Files => "files",
+                            InteractionFieldType.Image => "image",
+                            InteractionFieldType.Images => "images",
+                            _ => "text",
+                        },
+                        options = f.Options,
+                    }),
+                    submitLabel = "Send",
+                }
+            )
+        );
+        return blocks;
+    }
+
+    /// <summary>
+    /// A card shown in the chat (see <see cref="InteractionCard"/>): its rows as the chat's recap widget (SummaryCard), one
+    /// section per group of rows, and its choices, when it has some, as the chat's choice widget (ChoiceCard). Null when the
+    /// request carries no card.
+    /// </summary>
+    internal static List<JsonElement>? CardBlocksOf(InteractionRequest request)
+    {
+        if (InteractionCard.Of(request) is not { } card)
+            return null;
+
+        var blocks = new List<JsonElement>();
+        if (card.Rows.Count > 0)
+        {
+            blocks.Add(
+                JsonSerializer.SerializeToElement(
+                    new
+                    {
+                        type = "SummaryCard",
+                        title = card.Title,
+                        sections = card.Rows.GroupBy(r => r.Section ?? "").Select(g => new { label = g.Key, items = g.Select(r => new { key = r.Label, value = r.Value }) }),
+                        note = string.IsNullOrWhiteSpace(card.Message) ? null : card.Message.Trim(),
+                    },
+                    CardJson
+                )
+            );
+        }
+        else
+        {
+            blocks.Add(JsonSerializer.SerializeToElement(new { type = "text", text = string.IsNullOrWhiteSpace(card.Message) ? card.Title : $"**{card.Title}**\n\n{card.Message.Trim()}" }));
+        }
+
+        if (card.Choices.Count > 0)
+            blocks.Add(
+                JsonSerializer.SerializeToElement(
+                    new
+                    {
+                        type = "ChoiceCard",
+                        title = card.Rows.Count > 0 ? "Your choice" : card.Title,
+                        multiple = false,
+                        options = card.Choices.Select(c => new { id = c, label = c }),
+                        submitLabel = "Send",
+                    }
+                )
+            );
+        return blocks;
+    }
 
     private static InteractionResponse CompletedResponse(InteractionRequest request, ChannelBinding channel, InteractionThread thread, ThreadMessage message, IReadOnlyDictionary<string, object?> metadata) =>
         new()

@@ -23,7 +23,7 @@ internal static class LibraryReferences
             }
         }
 
-        if (LibraryCallSteps.KindOf(node.NodeType) is { } kind)
+        if (LibraryCallSteps.CalledKindOf(node.NodeType) is { } kind)
         {
             Add(Text(LibraryCallSteps.EntityInput), LibraryKinds.Of(kind));
         }

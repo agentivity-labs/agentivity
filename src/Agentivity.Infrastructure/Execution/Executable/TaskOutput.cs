@@ -18,6 +18,12 @@ public sealed record TaskOutput(string TaskId, string AgentId, string Content)
     /// <summary>When this output was produced.</summary>
     public DateTimeOffset OccurredAt { get; init; } = DateTimeOffset.UtcNow;
 
+    /// <summary>
+    /// What this task received, as it received it: a member called twice by its manager has two tasks, each with its own input (the
+    /// team's goal the first time, its teammates' reports after). Null when the member kind does not say it.
+    /// </summary>
+    public string? Input { get; init; }
+
     /// <summary>Structured artifacts produced alongside the textual content (files, data, URLs…).</summary>
     public IReadOnlyList<TaskArtifact> Artifacts { get; init; } = [];
 
@@ -26,6 +32,9 @@ public sealed record TaskOutput(string TaskId, string AgentId, string Content)
     /// which agent topologyPosition should receive control next.
     /// </summary>
     public string? NextAgentTopologyPositionId { get; init; }
+
+    /// <summary>What the agent of <see cref="NextAgentTopologyPositionId"/> is about to do, in a few words for a customer, when the routing decision said it.</summary>
+    public string? NextAgentActivity { get; init; }
 
     /// <summary>
     /// True when <see cref="NextAgentTopologyPositionId"/> is an <c>ask_agent</c> target rather

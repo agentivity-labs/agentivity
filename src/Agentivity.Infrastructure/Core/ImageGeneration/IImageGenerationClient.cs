@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Agentivity.Infrastructure.Core.ImageGeneration;
 
 /// <summary>
@@ -75,6 +77,12 @@ public sealed record ImageGenerationRequest
     /// Additional metadata to pass to the provider.
     /// </summary>
     public IReadOnlyDictionary<string, object?>? Metadata { get; init; }
+
+    /// <summary>
+    /// Parameters of the provider itself, put in the body of the request as they are, over what the request sets: what keeps the
+    /// options of a provider (a style of Recraft, a colour palette) without a step of its own.
+    /// </summary>
+    public IReadOnlyDictionary<string, JsonElement>? ExtraParameters { get; init; }
 }
 
 /// <summary>

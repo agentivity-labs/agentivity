@@ -59,7 +59,7 @@ public static class AgentTurnOutcomeReporter
                 Kind: RunEventKind.run_completed,
                 EventName: "agent_run_completed",
                 OccurredAtUtc: completedAt,
-                Payload: new { content = response },
+                Payload: new { content = response, jobFinished = runRepository is not null && (await runRepository.FindAsync(runId, ct).ConfigureAwait(false))?.JobFinished == true },
                 Terminal: true,
                 ExecutionId: executionId,
                 StreamId: streamId

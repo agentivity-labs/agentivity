@@ -12,11 +12,8 @@ namespace Agentivity.Infrastructure.Execution.Executions.Metrics;
 /// cheaply across many executions ("time saved this week") without touching the heavier trace
 /// blobs, and to keep surviving even if execution traces are ever pruned/archived for storage. One
 /// record per execution, written once when it reaches <c>ExecutionRecord.State == "completed"</c>
-/// — never updated afterwards.
-/// <para>
-/// Fields reserved for later usage-metering (tokens/cost/model) are nullable so they can be added
-/// without a migration — this is a JSON-on-disk store, not a schema.
-/// </para>
+/// — never updated afterwards. What the models cost is not here: it is counted call by call, failed
+/// executions included (see <see cref="Core.Llm.Usage.ILlmUsageStore"/>).
 /// </summary>
 public sealed record ExecutionMetricsRecord(
     string ExecutionId,
@@ -25,8 +22,5 @@ public sealed record ExecutionMetricsRecord(
     int UnitsOfWork,
     int HandoffCount,
     double EstimatedMinutesSaved,
-    string? EntityId = null,
-    int? TokensUsed = null,
-    double? CostUsd = null,
-    string? ModelUsed = null
+    string? EntityId = null
 );

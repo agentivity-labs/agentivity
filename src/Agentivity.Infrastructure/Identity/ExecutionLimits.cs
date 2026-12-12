@@ -44,9 +44,15 @@ public sealed class ExecutionLimits(IEdition edition, IRunRecordStore runs, Time
     public async Task<object?> RefusalAsync(CancellationToken ct)
     {
         if (edition.Limit(EditionLimits.MaxParallelRuns) is { } most && (await RunningAsync(ct).ConfigureAwait(false)).Count >= most)
+        {
+            EditionRefusals.Reached("limit", "parallel executions");
             return new { error = "edition_limit", message = $"The {edition.Name} edition runs {most} executions at the same time: wait for one to finish, or choose a bigger plan." };
+        }
         if (edition.Limit(EditionLimits.MaxDiskGb) is { } gigabytes && DiskBytes() is var used && used >= gigabytes * Gigabyte)
+        {
+            EditionRefusals.Reached("limit", "disk");
             return new { error = "edition_limit", message = $"The {edition.Name} edition holds {gigabytes} GB, and the workspace holds {used / (double)Gigabyte:0.0} GB: delete what you no longer need, or choose a bigger plan." };
+        }
         return null;
     }
 

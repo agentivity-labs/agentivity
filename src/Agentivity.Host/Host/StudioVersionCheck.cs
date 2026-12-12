@@ -31,6 +31,11 @@ public static class StudioVersionCheck
             context.Response.OnStarting(() =>
             {
                 context.Response.Headers[Header] = version;
+                // Kept by a cache in between, an answer would give an earlier version after an update, and the Studio would reload
+                // itself for nothing, again and again: a proxy in between keeps what ends like a file (a node's icon.svg) when nothing says
+                // otherwise. Nothing of the API is kept, unless the answer says so itself.
+                if (context.Request.Path.StartsWithSegments("/api") && string.IsNullOrEmpty(context.Response.Headers.CacheControl))
+                    context.Response.Headers.CacheControl = "no-store";
                 return Task.CompletedTask;
             });
 

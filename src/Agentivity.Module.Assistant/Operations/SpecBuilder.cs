@@ -50,6 +50,7 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
         // Rehearsal on a copy: every step is tried, so that every problem is reported, not only the first.
         var copy = ChangesetJson.Read(ChangesetJson.Write(changeset));
         var failed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pending = new List<(Step Step, OperationOutcome Outcome, string Warning)>();
         foreach (var step in plan)
         {
             if (step.Needs.FirstOrDefault(n => failed.Contains(n)) is { } missing)
@@ -70,7 +71,15 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
             }
 
             foreach (var warning in outcome.Warnings)
-                notes.Add($"{step.Where}: {warning}");
+                pending.Add((step, outcome, warning));
+        }
+
+        // A warning a later step of the plan resolved is not said: a member added with no group, then grouped by the spec's groups.
+        foreach (var (step, outcome, warning) in pending)
+        {
+            if (step.Op.Op == "add_member" && GroupedSince(copy, step.Entity, outcome))
+                continue;
+            notes.Add($"{step.Where}: {warning}");
         }
 
         if (problems.Count > 0)
@@ -99,6 +108,16 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
     }
 
     // ── From the description to operations ────────────────────────────────────────────────────
+
+    // Whether the member an add_member put in the team has a group once the whole plan has run on the rehearsal copy.
+    private static bool GroupedSince(Changeset copy, string team, OperationOutcome added)
+    {
+        var position = added.Produced?["position"]?.GetValue<string>();
+        var entity = copy.Entities.FirstOrDefault(e => string.Equals(e.Name, team, StringComparison.OrdinalIgnoreCase));
+        var member = (entity?.Draft["members"] as JsonArray)?.OfType<JsonObject>()
+            .FirstOrDefault(m => string.Equals(m["topologyPositionId"]?.GetValue<string>(), position, StringComparison.OrdinalIgnoreCase));
+        return member?["group"]?.GetValue<string>() is { Length: > 0 };
+    }
 
     private static List<Step> Translate(JsonNode? spec, CapabilitySnapshot platform, Changeset changeset, List<SpecProblem> problems, List<string> notes)
     {
@@ -313,8 +332,21 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
 
         var steps = entity["steps"] as JsonArray ?? [];
         var resources = entity["resources"] as JsonArray ?? [];
-        if (steps.Count == 0 && resources.Count == 0)
-            problems.Add(new SpecProblem(at, $"'{name}' has no steps.", "List its steps in \"steps\": [{\"id\", \"type\", \"inputs\"}]."));
+
+        // An agent said by what it does: its instructions and the applications it uses. Its step is made here; the author writes
+        // no type for it, nor for what gives it an application.
+        var apps = kind == EntityKinds.Agent ? entity["apps"] as JsonArray ?? [] : [];
+        var instructions = kind == EntityKinds.Agent ? Text(entity, "instructions") : null;
+        // Its resources (a model, other tools) may come with it, written "for": "agent": the step they go to is still made here.
+        if (kind == EntityKinds.Agent && steps.Count == 0 && (instructions is not null || apps.Count > 0 || resources.Count > 0))
+        {
+            var agentStep = new JsonObject { ["id"] = AgentStepId, ["type"] = AgentStepType };
+            if (instructions is not null)
+                agentStep["inputs"] = new JsonObject { ["system_prompt"] = instructions };
+            steps = [agentStep];
+        }
+        else if (steps.Count == 0 && resources.Count == 0)
+            problems.Add(new SpecProblem(at, $"'{name}' has no steps.", kind == EntityKinds.Agent ? "Say what the agent does in \"instructions\", and the applications it uses in \"apps\"." : "List its steps in \"steps\": [{\"id\", \"type\", \"inputs\"}]."));
 
         // A resource written among the steps is still a resource: the catalog says which a type is.
         var flow = new List<JsonObject>();
@@ -334,6 +366,23 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
             var id = Text(step.s, "id");
             var type = Text(step.s, "type");
             var where = $"steps[{step.index}]" + (id is null ? "" : $" '{id}'");
+
+            // A step said by what it does in an application: its type and the operation chosen on it come from the application.
+            if (type is null && step.s["app"] is not null)
+            {
+                var (built, wrong) = AppSteps.Compile(step.s, platform, $"{at}.{where}");
+                if (wrong is not null)
+                {
+                    problems.Add(wrong);
+                    continue;
+                }
+
+                type = built!.Type;
+                id ??= OperationEngine.Identifier(built.App);
+                step.s["inputs"] = built.Inputs;
+                notes.Add($"'{id}' does {built.Operation} in {built.App}.");
+            }
+
             if (id is null || type is null)
             {
                 problems.Add(new SpecProblem($"{at}.{where}", "A step needs an \"id\" and a \"type\".", "Use ids you choose (letters, digits, - and _) and a type from the catalog."));
@@ -346,10 +395,52 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
                 continue;
             }
 
+            // The step of an application inside an agent: what the agent needs is the application itself, given as a tool.
+            if (kind == EntityKinds.Agent && AppOfStep(type, platform) is { } stepApp)
+            {
+                problems.Add(new SpecProblem($"{at}.{where}", $"'{type}' is the {stepApp} step of a workflow: an agent does not run steps.", $"Give the agent {stepApp} in \"apps\": [{{\"app\": \"{stepApp}\", \"use\": \"read\" or \"change\"}}], and remove this step."));
+                continue;
+            }
+
+            if (AppHint(type, platform) is { } hint)
+            {
+                problems.Add(new SpecProblem($"{at}.{where}", $"There is no node type '{type}'. {hint}"));
+                continue;
+            }
+
             var args = new JsonObject { ["entity"] = name, ["type"] = type, ["id"] = id };
+            // Its name on the canvas, what it does here: a step without one is said to the author when it is made.
+            if (Text(step.s, "label") is { } label)
+                args["label"] = label;
             if (step.s["inputs"] is JsonObject inputs)
                 args["inputs"] = inputs.DeepClone();
             plan.Add(new Step(new BuilderOperation("add_node", args), $"{at}.{where}", id, [], name));
+        }
+
+        // The applications the agent uses, each given to its agent step by the node the application declares for agents.
+        if (apps.Count > 0)
+        {
+            var agentSteps = flow.Concat(steps.OfType<JsonObject>()).Where(s => Text(s, "type") == AgentStepType).Select(s => Text(s, "id")).Where(i => i is not null).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (agentSteps.Count != 1)
+                problems.Add(new SpecProblem($"{at}.apps", agentSteps.Count == 0 ? $"'{name}' has no agent step to give the applications to." : $"'{name}' has several agent steps: say which uses each application with \"for\".", "Leave out \"steps\" and say the agent's \"instructions\": its step is made for you."));
+            else
+            {
+                for (var a = 0; a < apps.Count; a++)
+                {
+                    var (access, problem) = AgentApps.Compile(apps[a], platform, $"{at}.apps[{a}]");
+                    if (problem is not null)
+                    {
+                        problems.Add(problem);
+                        continue;
+                    }
+
+                    var id = access!.Id;
+                    for (var n = 2; !ids.Add(id); n++)
+                        id = $"{access.Id}_{n}";
+                    plan.Add(new Step(new BuilderOperation("add_resource", new JsonObject { ["entity"] = name, ["type"] = access.Type, ["id"] = id, ["to"] = agentSteps[0], ["label"] = AgentApps.LabelOf(access), ["inputs"] = access.Inputs }), $"{at}.apps[{a}]", id, [agentSteps[0]!], name));
+                    notes.Add($"'{name}' uses {access.App}: {string.Join(", ", access.Allowed)}.");
+                }
+            }
         }
 
         // Connections: each resource is attached to the step that uses it; the others are the flow between steps.
@@ -418,7 +509,15 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
                 continue;
             }
 
+            if (AppHint(type, platform) is { } guessed)
+            {
+                problems.Add(new SpecProblem(where, $"There is no node type '{type}'. {guessed}"));
+                continue;
+            }
+
             var args = new JsonObject { ["entity"] = name, ["type"] = type, ["id"] = id, ["to"] = target.For };
+            if (Text(res.r, "label") is { } label)
+                args["label"] = label;
             if (target.Port is not null)
                 args["port"] = target.Port;
             if (res.r["inputs"] is JsonObject inputs)
@@ -447,18 +546,45 @@ public sealed class SpecBuilder(IBuilderApi builder, OperationEngine engine, ICa
         plan.Add(new Step(new BuilderOperation("complete_resources", new JsonObject { ["entity"] = name }), $"{at}.resources", null, [], name));
     }
 
+    // The step an agent is made of, and the id it gets when the author describes the agent by what it does.
+    private const string AgentStepType = "ai.node";
+    private const string AgentStepId = "agent";
+
+    /// <summary>The application whose workflow step <paramref name="type"/> is, or null.</summary>
+    private static string? AppOfStep(string type, CapabilitySnapshot platform) =>
+        platform.Get(CapabilityKinds.Node, type)?.Details["app"] is JsonObject app && app["role"]?.GetValue<string>() == AppRoles.Step ? app["name"]?.GetValue<string>() : null;
+
+    /// <summary>
+    /// For a type that does not exist and names an application ("ai.tools.app.slack"): what the application offers, exactly,
+    /// instead of the closest words. Null for a type that exists or names none.
+    /// </summary>
+    internal static string? AppHint(string type, CapabilitySnapshot platform)
+    {
+        if (platform.Get(CapabilityKinds.Node, type) is not null)
+            return null;
+        var words = type.ToLowerInvariant().Split(['.', '_', '-', ' '], StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        var joined = string.Concat(type.ToLowerInvariant().Where(char.IsLetterOrDigit));
+        var app = CapabilityApps.Of(platform).FirstOrDefault(a => words.Contains(a.Id.ToLowerInvariant()) || joined.EndsWith(string.Concat(a.Id.ToLowerInvariant().Where(char.IsLetterOrDigit)), StringComparison.Ordinal));
+        if (app is null)
+            return null;
+        var forAgent = app.ForAnAgent is null ? $"An agent cannot use {app.Name}." : $"An agent gets {app.Name} through \"apps\": [{{\"app\": \"{app.Name}\", \"use\": \"read\" or \"change\"}}] (no type to write).";
+        var step = app.Steps.Count > 0 ? $" In a workflow, its step is {string.Join(" or ", app.Steps)}." : "";
+        return forAgent + step;
+    }
+
     private static void TranslateTeam(JsonObject entity, string name, string at, List<Step> plan, List<SpecProblem> problems)
     {
         plan.Add(new Step(new BuilderOperation("create_entity", new JsonObject { ["kind"] = "team", ["name"] = name }), at, null, [], name));
 
-        if ((Text(entity, "orchestrator") ?? Text(entity, "pattern")) is { } orchestrator)
+        // Its way of working: the id of a pattern, or how the members work together in words — the engine names the pattern.
+        if ((Text(entity, "orchestrator") ?? Text(entity, "pattern") ?? Text(entity, "works") ?? Text(entity, "how")) is { } orchestrator)
             plan.Add(new Step(new BuilderOperation("set_orchestrator", new JsonObject { ["entity"] = name, ["orchestrator"] = orchestrator }), $"{at}.orchestrator", null, [], name));
         else
-            problems.Add(new SpecProblem(at, $"The team '{name}' needs its way of working.", "Give \"orchestrator\": one of the ids listed in the instructions."));
+            problems.Add(new SpecProblem(at, $"The team '{name}' needs its way of working.", "Give \"orchestrator\": the id of one of the patterns listed in the instructions, or say in \"works\" how the members work together."));
 
         var members = entity["members"] as JsonArray ?? [];
         if (members.Count == 0)
-            problems.Add(new SpecProblem(at, $"The team '{name}' has no members.", "List them in \"members\": [{\"id\", \"agent\"}]."));
+            problems.Add(new SpecProblem(at, $"The team '{name}' has no members.", "List them in \"members\": [{\"agent\": the name of one that exists or that this description builds, \"role\": what it handles here}]."));
 
         // How a member can be referred to later (manager, connections): its position id, its agent's name or its display name.
         var positionOf = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

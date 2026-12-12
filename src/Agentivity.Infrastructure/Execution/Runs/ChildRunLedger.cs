@@ -18,8 +18,13 @@ public static class ChildRunLedger
     /// <summary>Makes the run known, with its parent and the step that called it (both are carried by <paramref name="child"/>).</summary>
     public static async ValueTask RegisterAsync(IRepository<RunContext, RunRecord>? runs, RunContext child, CancellationToken ct = default)
     {
-        if (runs is not null)
-            await runs.AddAsync(child, ct).ConfigureAwait(false);
+        if (runs is null)
+            return;
+        // A run taken up again is made anew under its id: it goes on from where its turn stopped, as its record kept it (even
+        // after a restart), not from nothing.
+        if (child.Conversation is null && await runs.FindAsync(child.RunId, ct).ConfigureAwait(false) is { Conversation: { } kept } before && !ReferenceEquals(before, child))
+            child.Conversation = kept;
+        await runs.AddAsync(child, ct).ConfigureAwait(false);
     }
 
     /// <summary>Records where the run stands. A run left "running" when it is not would be taken for one a crash interrupted.</summary>

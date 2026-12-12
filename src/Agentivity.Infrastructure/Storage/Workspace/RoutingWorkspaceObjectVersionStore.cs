@@ -13,8 +13,12 @@ public sealed class RoutingWorkspaceObjectVersionStore : IWorkspaceObjectVersion
     private readonly IReadOnlyDictionary<string, IWorkspaceObjectVersionStore> _byObjectType;
     private readonly WorkspaceObjectVersioningCapabilities _capabilities;
 
-    public RoutingWorkspaceObjectVersionStore(IEnumerable<IWorkspaceStoreContribution> contributions)
+    private readonly WorkspaceChanges? _changes;
+
+    /// <param name="changes">Where a version put back is said, as any save is, so the open pages show it at once.</param>
+    public RoutingWorkspaceObjectVersionStore(IEnumerable<IWorkspaceStoreContribution> contributions, WorkspaceChanges? changes = null)
     {
+        _changes = changes;
         var map = new Dictionary<string, IWorkspaceObjectVersionStore>(StringComparer.OrdinalIgnoreCase);
         foreach (var contribution in contributions)
         {
@@ -57,8 +61,14 @@ public sealed class RoutingWorkspaceObjectVersionStore : IWorkspaceObjectVersion
             ? store.GetVersionAsync(objectType, objectId, versionId, cancellationToken)
             : ValueTask.FromResult(StorageResult<WorkspaceObjectEnvelope>.Fail($"Versioning is not available for object type '{objectType}'."));
 
-    public ValueTask<StorageResult<WorkspaceObjectVersionInfo>> RestoreVersionAsync(string objectType, string objectId, string versionId, WorkspaceObjectVersionRestoreRequest request, CancellationToken cancellationToken = default) =>
-        Resolve(objectType) is { } store
-            ? store.RestoreVersionAsync(objectType, objectId, versionId, request, cancellationToken)
-            : ValueTask.FromResult(StorageResult<WorkspaceObjectVersionInfo>.Fail($"Versioning is not available for object type '{objectType}'."));
+    public async ValueTask<StorageResult<WorkspaceObjectVersionInfo>> RestoreVersionAsync(string objectType, string objectId, string versionId, WorkspaceObjectVersionRestoreRequest request, CancellationToken cancellationToken = default)
+    {
+        if (Resolve(objectType) is not { } store)
+            return StorageResult<WorkspaceObjectVersionInfo>.Fail($"Versioning is not available for object type '{objectType}'.");
+        var restored = await store.RestoreVersionAsync(objectType, objectId, versionId, request, cancellationToken).ConfigureAwait(false);
+        // The space is not known here: told to everyone who lists the library, who reads it again (neither it nor its id is said).
+        if (restored.Success && _changes is not null && WorkspaceChanges.ListedAs(objectType) is { } name)
+            _changes.Publish(new WorkspaceChange(WorkspaceChange.Saved, name));
+        return restored;
+    }
 }

@@ -26,4 +26,14 @@ public static class LibraryCallSteps
             Workflow => ExecutableKind.Workflow,
             _ => null,
         };
+
+    /// <summary>The tool an agent runs a workflow of the library with: it names the workflow the same way, in <see cref="EntityInput"/>.</summary>
+    public const string WorkflowTool = "ai.tools.workflow";
+
+    /// <summary>
+    /// What a node of this type names in <see cref="EntityInput"/>, whether it is a step that calls it or a tool of an agent that runs
+    /// it: what follows the references of the library (renames, deletions, the Templates) reads it here. Null when it names nothing.
+    /// </summary>
+    public static ExecutableKind? CalledKindOf(string? nodeType) =>
+        KindOf(nodeType) ?? (string.Equals(nodeType, WorkflowTool, StringComparison.OrdinalIgnoreCase) ? ExecutableKind.Workflow : null);
 }

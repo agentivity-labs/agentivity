@@ -116,10 +116,26 @@ public static class SpaceScope
     /// started, runs with the element it was started on, as a closed box (what it calls may be in a space its caller does not see).
     /// </summary>
     /// <param name="spaceId">Where what it makes goes: the space of the execution (by default, the space worked in).</param>
-    public static Task RunUnlimited(Func<Task> work, CancellationToken cancellationToken = default, string? spaceId = null)
+    /// <param name="kind">What kind of work it is, for the work the server holds (<see cref="Hosting.InactivityCoordinator"/>).</param>
+    public static Task RunUnlimited(Func<Task> work, CancellationToken cancellationToken = default, string? spaceId = null, string kind = "execution")
     {
         using (Unlimited(spaceId ?? CurrentSpaceId))
-            return Task.Run(work, cancellationToken);
+            return Hosting.InactivityCoordinator.Current.Run(kind, work, cancellationToken);
+    }
+
+    /// <summary>
+    /// The spaces of the work being done now, to be taken up by work that goes on apart from it (a turn of the assistant, which
+    /// does not flow from the request that starts it): what it sees, the space it works in and the one looked at stay the same.
+    /// </summary>
+    public static Func<IDisposable> Carried()
+    {
+        var scope = Ambient.Value;
+        return () =>
+        {
+            var before = Ambient.Value;
+            Ambient.Value = scope;
+            return new Restore(before);
+        };
     }
 
     private sealed class Restore(Scope? before) : IDisposable

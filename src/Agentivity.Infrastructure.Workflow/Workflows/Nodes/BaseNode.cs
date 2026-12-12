@@ -21,6 +21,7 @@ public abstract class BaseNode : Node, INodeMetadataProvider
     private NodeIcon? _icon;
     private NodeMetadata? _nodeMetadata;
     private NodeEffects? _effects;
+    private NodeApp? _app;
     private string? _dynamicOutputs;
 
     protected BaseNode(string name)
@@ -124,6 +125,29 @@ public abstract class BaseNode : Node, INodeMetadataProvider
 
         var choiceOptions = choices.Select(c => new ChoiceOption(c.value, c.label)).ToList();
         _inputDefinitions[name] = new ArgumentDefinition(name, ArgumentType.Choice, description, defaultValue, null, editorMode, choiceOptions, null, ui, triggersReconfigure) { Required = required };
+    }
+
+    /// <summary>
+    /// Defines a list input whose entries are declared property by property (see <see cref="ListEntries"/>): edited as a list
+    /// in the Studio, described entry by entry in the catalogue, checked by the validator.
+    /// </summary>
+    protected void DefineList(string name, string description, IReadOnlyList<ListEntryProperty> entries, ArgumentUiMetadata? ui = null, bool? required = null)
+    {
+        var shown = ui ?? new ArgumentUiMetadata();
+        DefineInput(
+            name,
+            ArgumentType.Structured,
+            description,
+            ui: new ArgumentUiMetadata
+            {
+                Editor = ListEntries.Editor,
+                StructuredEditorDefinition = ListEntries.Definition(entries),
+                Group = shown.Group,
+                Order = shown.Order,
+                Tab = shown.Tab,
+            },
+            required: required
+        );
     }
 
     /// <summary>
@@ -307,6 +331,15 @@ public abstract class BaseNode : Node, INodeMetadataProvider
     /// </summary>
     protected void DefineEffects(NodeEffects effects) => _effects = effects;
 
+    /// <summary>
+    /// Says which application this node belongs to and what it is for it (its step, an agent's access, a channel). Call it once in
+    /// the constructor of a node that works with an application.
+    /// </summary>
+    protected void DefineApp(NodeApp app) => _app = app ?? throw new ArgumentNullException(nameof(app));
+
+    /// <summary>The application this node belongs to, or null for a node that works with none.</summary>
+    public NodeApp? App => _app;
+
     /// <summary>Says that <paramref name="nodeType"/> replaces this node: kept for the workflows that use it, no longer offered.</summary>
     protected void DefineReplacedBy(string nodeType) =>
         _nodeMetadata = (_nodeMetadata ?? throw new InvalidOperationException("Define the metadata before saying what replaces the node.")) with { ReplacedBy = nodeType };
@@ -418,6 +451,9 @@ public interface INodeMetadataProvider
 
     /// <summary>How the node's outputs that depend on its configuration are named; null when every output is declared.</summary>
     string? DynamicOutputs => null;
+
+    /// <summary>The application the node belongs to and what it is for it; null for a node that works with none.</summary>
+    NodeApp? App => null;
 }
 
 public sealed record NodeInputDescriptor(string Name, string Type, string? Description, string EditorMode, string? CredentialsTemplateId = null, IReadOnlyList<ChoiceOptionDto>? Choices = null, ArgumentUiMetadata? Ui = null, bool TriggersReconfigure = false, bool? Required = null, object? DefaultValue = null);

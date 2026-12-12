@@ -15,6 +15,12 @@ public sealed record ExecutionRecord
     public string? CurrentRunId { get; init; }
     public List<string> RunIds { get; init; } = [];
 
+    /// <summary>See <see cref="ExecutionContext.JobCounted"/>.</summary>
+    public bool JobCounted { get; init; } = true;
+
+    /// <summary>See <see cref="ExecutionContext.MessagesSinceJob"/>.</summary>
+    public int MessagesSinceJob { get; init; }
+
     /// <summary>
     /// SSE channel identifier — from <c>ExecutionContext.StreamId</c>.
     /// Persisted so the channel can be reconstructed when resuming a paused execution.
@@ -33,11 +39,20 @@ public sealed record ExecutionRecord
     /// </summary>
     public Agentivity.Infrastructure.Identity.Caller? StartedBy { get; init; }
 
+    /// <summary>The people it is shared with, besides who started it.</summary>
+    public List<Agentivity.Infrastructure.Identity.ExecutionParticipant> Participants { get; init; } = [];
+
     /// <summary>The space it belongs to: the space of what it runs.</summary>
     public string SpaceId { get; init; } = Agentivity.Infrastructure.Storage.Workspace.WorkspaceSpaces.Default;
 
     /// <summary>What started it when it was not a person asking (a schedule: <c>schedule:&lt;id&gt;</c>); null otherwise.</summary>
     public string? Origin { get; init; }
+
+    /// <summary>The files given to it (the photos of its messages, the files a workflow starts with), kept as long as it is.</summary>
+    public List<Agentivity.Domain.Arguments.FileRef> Files { get; init; } = [];
+
+    /// <summary>See <see cref="ExecutionContext.Values"/>: written with their types (see <see cref="Agentivity.Domain.Arguments.TypedValueJson"/>).</summary>
+    public Agentivity.Domain.Arguments.TypedValues? Values { get; init; }
 
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset UpdatedAt { get; init; }

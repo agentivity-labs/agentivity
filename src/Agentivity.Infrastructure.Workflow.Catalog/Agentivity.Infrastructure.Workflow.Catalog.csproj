@@ -29,6 +29,13 @@
     <PackageReference Include="PdfPig" Version="0.1.9" />
     <!-- document.extract_text: DOCX text extraction — Microsoft's own OOXML SDK (MIT). -->
     <PackageReference Include="DocumentFormat.OpenXml" Version="3.3.0" />
+    <!-- core.image.edit: crop, resize, text, logo… done on the server (MIT); the Linux natives need no system library. -->
+    <PackageReference Include="SkiaSharp" Version="4.154.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.154.0" />
+    <!-- document.create_pdf: the PDF is laid out and written on the server (MIT, managed, no browser); its text in HankenGrotesk. -->
+    <PackageReference Include="PDFsharp-MigraDoc" Version="6.2.4" />
+    <!-- document.create_pdf: the Markdown of a report read as HTML (BSD-2-Clause). -->
+    <PackageReference Include="Markdig" Version="0.45.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -36,6 +43,8 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Icons\**\*.svg" />
+    <!-- The font of the texts Image Edit writes (SIL Open Font License, Fonts/OFL-HankenGrotesk.txt): a server may have none. -->
+    <EmbeddedResource Include="Fonts\*.ttf" />
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Nodes\AI\Llm\Capabilities\" />

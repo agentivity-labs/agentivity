@@ -43,6 +43,7 @@ public sealed class HumanInteractionNode : BaseNode
             },
             required: false
         );
+        DefineInput("files", ArgumentType.FilesRef, "Files shown with it: the photos, the PDF to approve. The chat shows the images and opens the documents", ui: new ArgumentUiMetadata { Group = "Content", Order = 25 }, required: false);
         DefineInput("message_id", ArgumentType.Text, "Existing message identifier for update/delete", ui: new ArgumentUiMetadata { Group = "Targets", Order = 30 }, required: false);
         DefineInput("thread_id", ArgumentType.Text, "Conversation thread identifier", ui: new ArgumentUiMetadata { Group = "Targets", Order = 40 }, required: false);
         DefineInput("conversation_id", ArgumentType.Text, "Conversation identifier", ui: new ArgumentUiMetadata { Group = "Targets", Order = 50 }, required: false);
@@ -127,8 +128,16 @@ public sealed class HumanInteractionNode : BaseNode
             ExecutionId = services.ExecutionId,
             StreamId = services.StreamId,
             Timeout = effectiveTimeoutMinutes > 0 ? TimeSpan.FromMinutes(effectiveTimeoutMinutes) : null,
-            Metadata = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase),
+            Metadata = WithFiles(args),
         };
+    }
+
+    // The files shown with the message, on its metadata.
+    internal static Dictionary<string, object?> WithFiles(ArgumentInputValues args, Dictionary<string, object?>? metadata = null)
+    {
+        metadata ??= new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        Agentivity.Infrastructure.Interactions.InteractionFiles.Put(metadata, Agentivity.Domain.Arguments.FileRef.ListFrom(args.GetRaw("files")));
+        return metadata;
     }
 
     private static string? NullIfWhiteSpace(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;

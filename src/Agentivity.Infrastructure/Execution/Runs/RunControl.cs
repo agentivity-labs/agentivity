@@ -11,6 +11,7 @@ public sealed class RunControl : IDisposable
     private readonly SemaphoreSlim _pauseSemaphore;
     private volatile bool _isPaused;
     private volatile bool _isCancelled;
+    private volatile bool _suspendRequested;
     private bool _disposed;
 
     public RunControl(CancellationToken externalToken = default)
@@ -22,6 +23,22 @@ public sealed class RunControl : IDisposable
     public CancellationToken Token => _cts.Token;
     public bool IsPaused => _isPaused;
     public bool IsCancelled => _isCancelled || _cts.Token.IsCancellationRequested;
+
+    /// <summary>Whether the run is asked to stop at its next checkpoint, durably paused (see <see cref="RequestSuspend"/>).</summary>
+    public bool SuspendRequested => _suspendRequested;
+
+    /// <summary>
+    /// Asks the run to stop at its next checkpoint, durably paused: <see cref="CheckpointAsync"/> then throws
+    /// <see cref="RunPausedException"/> rather than holding the run in memory. Where it stands was saved just before (an
+    /// agent saves its conversation, then reaches its checkpoint); it is taken up again from there.
+    /// </summary>
+    public void RequestSuspend()
+    {
+        if (_isCancelled || _disposed)
+            return;
+        _suspendRequested = true;
+        Resume();
+    }
 
     public void Pause()
     {
@@ -71,6 +88,8 @@ public sealed class RunControl : IDisposable
     public async ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfCancelled();
+        if (_suspendRequested)
+            throw new RunPausedException();
         if (!_isPaused)
             return;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cts.Token);
@@ -95,3 +114,9 @@ public sealed class RunControl : IDisposable
         _pauseSemaphore.Dispose();
     }
 }
+
+/// <summary>
+/// A run stopped at a checkpoint because it was asked to pause durably (<see cref="RunControl.RequestSuspend"/>): not a
+/// failure. Whoever runs it marks it paused; it is taken up again from where it saved itself.
+/// </summary>
+public sealed class RunPausedException() : Exception("The run was paused.");

@@ -8,12 +8,15 @@ namespace Agentivity.Infrastructure.DataTables.Runtime;
 /// An open Data Table: a proxy for its real table in the workspace's database (see <see cref="IDataTableStore"/>). Every row
 /// written is written there at once, every search is done there; nothing of the table is held here but its schema.
 /// </summary>
-public sealed class LiveDataTable(IDataTableStore store, DataTableSchema schema)
+public sealed class LiveDataTable(IDataTableStore store, DataTableSchema schema, string? name = null)
 {
     public DataTableSchema Schema { get; } = schema ?? throw new ArgumentNullException(nameof(schema));
 
     /// <summary>The id of the table.</summary>
     public string Id => Schema.TableName;
+
+    /// <summary>The table's name, as people gave it (its id when it has none).</summary>
+    public string Name { get; } = string.IsNullOrWhiteSpace(name) ? schema.TableName : name.Trim();
 
     /// <summary>Every column a search can use: <c>id</c>, <c>createdAt</c>, <c>updatedAt</c>, then the table's own.</summary>
     public IReadOnlyList<string> SearchableColumns => [.. DataTableSearchPlan.SystemColumns, .. Schema.Columns.Select(c => c.Name)];
@@ -47,6 +50,13 @@ public sealed class LiveDataTable(IDataTableStore store, DataTableSchema schema)
     /// </summary>
     public ValueTask<DataTableQueryResult> QueryAsync(string tableName, string sql, int? maxRows, TimeSpan timeout, CancellationToken cancellationToken = default) =>
         store.QueryAsync(Schema, tableName, sql, maxRows, timeout, cancellationToken);
+
+    /// <summary>
+    /// One read-only SQL SELECT the platform wrote itself (figures and rows, never a text an agent or a person wrote),
+    /// on the table named <paramref name="tableName"/> (see <see cref="IDataTableStore.QueryWrittenByPlatformAsync"/>).
+    /// </summary>
+    public ValueTask<DataTableQueryResult> QueryWrittenByPlatformAsync(string tableName, string sql, int? maxRows, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        store.QueryWrittenByPlatformAsync(Schema, tableName, sql, maxRows, timeout, cancellationToken);
 
     /// <summary>
     /// Every row, a page at a time, in the order of their ids — for what needs them all, a template made of the table: never held

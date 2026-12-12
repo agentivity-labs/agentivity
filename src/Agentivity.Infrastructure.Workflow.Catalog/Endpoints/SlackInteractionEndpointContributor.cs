@@ -1,3 +1,4 @@
+using Agentivity.Infrastructure.Interactions;
 using Agentivity.Infrastructure.Http;
 using Agentivity.Infrastructure.Identity;
 using Agentivity.Infrastructure.Plugins;
@@ -6,6 +7,7 @@ using Agentivity.Infrastructure.Workflow.Services.CredentialsManagement;
 using Agentivity.Infrastructure.Workflows;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Logging;
 
@@ -19,7 +21,7 @@ public sealed class SlackInteractionEndpointContributor : IEndpointContributor
             .MapV1()
             .MapPost(
                 "/interactions/slack/events",
-                async (HttpRequest httpRequest, InteractionStore store, WorkflowEngine engine, CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILoggerFactory loggerFactory, CancellationToken ct) =>
+                async (HttpRequest httpRequest, InteractionStore store, CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILoggerFactory loggerFactory, [FromServices] DurableRunService durable, CancellationToken ct) =>
                 {
                     using var reader = new StreamReader(httpRequest.Body);
                     string rawBody = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
@@ -28,7 +30,7 @@ public sealed class SlackInteractionEndpointContributor : IEndpointContributor
                         return Results.BadRequest(new { status = "failed", error = "Slack request body is empty." });
                     }
 
-                    var processor = new SlackInteractionWebhookProcessor(store, engine, credentialsService, httpClientFactory, loggerFactory.CreateLogger<SlackInteractionWebhookProcessor>());
+                    var processor = new SlackInteractionWebhookProcessor(store, credentialsService, httpClientFactory, loggerFactory.CreateLogger<SlackInteractionWebhookProcessor>());
 
                     SlackWebhookProcessResult result = await processor.ProcessAsync(httpRequest.Headers["X-Slack-Request-Timestamp"].ToString(), httpRequest.Headers["X-Slack-Signature"].ToString(), rawBody, ct).ConfigureAwait(false);
 
@@ -38,7 +40,7 @@ public sealed class SlackInteractionEndpointContributor : IEndpointContributor
                         SlackWebhookProcessOutcome.Unauthorized => Results.Unauthorized(),
                         SlackWebhookProcessOutcome.Ignored => Results.Ok(new { status = "ignored", reason = result.Reason }),
                         SlackWebhookProcessOutcome.Failed => Results.BadRequest(new { status = "failed", error = result.Error }),
-                        SlackWebhookProcessOutcome.Resumable when result.SuspendedContext is not null => ResumeSlackInteraction(result, engine),
+                        SlackWebhookProcessOutcome.Resumable when result.Response is not null => await ResumeSlackInteractionAsync(result, durable, ct).ConfigureAwait(false),
                         _ => Results.BadRequest(new { status = "failed", error = "Slack interaction could not be processed." }),
                     };
                 }
@@ -48,16 +50,12 @@ public sealed class SlackInteractionEndpointContributor : IEndpointContributor
             .PublicRoute("Called by Slack: each call carries Slack's signature, checked against the signing secret of a Slack connection.");
     }
 
-    private static IResult ResumeSlackInteraction(SlackWebhookProcessResult result, WorkflowEngine engine)
+    // The one door of every run taken up again: its execution says where it stands, and it counts, as after any other answer.
+    private static async Task<IResult> ResumeSlackInteractionAsync(SlackWebhookProcessResult result, DurableRunService durable, CancellationToken ct)
     {
-        _ = engine.ResumeAfterInteractionAsync(result.SuspendedContext!, CancellationToken.None);
-        return Results.Ok(
-            new
-            {
-                status = "resumed",
-                runId = result.RunId,
-                requestId = result.RequestId,
-            }
-        );
+        RunResumeOutcome outcome = await durable.ResumeAsync(result.RunId!.Value, result.Response!, ct).ConfigureAwait(false);
+        return outcome.Success
+            ? Results.Ok(new { status = "resumed", runId = result.RunId, requestId = result.RequestId })
+            : Results.BadRequest(new { status = "failed", error = outcome.Error });
     }
 }

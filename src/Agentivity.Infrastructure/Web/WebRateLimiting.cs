@@ -56,7 +56,8 @@ public static class WebRateLimiting
         string? kind = null,
         string? provider = null,
         CancellationToken cancellationToken = default,
-        WebRateLimitPolicy? policyOverride = null
+        WebRateLimitPolicy? policyOverride = null,
+        bool onlyWhenNotTakenIn = false
     )
     {
         ArgumentNullException.ThrowIfNull(httpClient);
@@ -74,7 +75,9 @@ public static class WebRateLimiting
             try
             {
                 var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                if (!ShouldRetry(response.StatusCode) || attempt >= policy.MaxRetries)
+                // A call that changes something goes again only when the service said it did not take it in.
+                bool retry = onlyWhenNotTakenIn ? WasNotTakenIn(response.StatusCode) : ShouldRetry(response.StatusCode);
+                if (!retry || attempt >= policy.MaxRetries)
                 {
                     return new WebRateLimitSendResult(response, BuildDebugTrace(kind, provider, profile, attempt + 1, retryDelayMs, usedRetryAfter, (int)response.StatusCode, null));
                 }
@@ -88,7 +91,7 @@ public static class WebRateLimiting
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
             }
             // A call refused for leading inside the network is not tried again: it would be refused again.
-            catch (HttpRequestException ex) when (attempt < policy.MaxRetries && !PublicNetwork.IsRefusal(ex))
+            catch (HttpRequestException ex) when (attempt < policy.MaxRetries && !onlyWhenNotTakenIn && !PublicNetwork.IsRefusal(ex))
             {
                 var (delay, _) = GetDelay(retryAfter: null, attempt, policy);
                 retryDelayMs.Add(delay.TotalMilliseconds);
@@ -108,7 +111,10 @@ public static class WebRateLimiting
         }
     }
 
-    public static bool ShouldRetry(HttpStatusCode statusCode) => statusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
+    public static bool ShouldRetry(HttpStatusCode statusCode) => WasNotTakenIn(statusCode) || statusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
+
+    /// <summary>Too many requests, or Notion's 529 for an overloaded service: refused before anything was done.</summary>
+    private static bool WasNotTakenIn(HttpStatusCode statusCode) => statusCode is HttpStatusCode.TooManyRequests or (HttpStatusCode)529;
 
     private static (TimeSpan Delay, bool UsedRetryAfter) GetDelay(RetryConditionHeaderValue? retryAfter, int attempt, WebRateLimitPolicy policy)
     {

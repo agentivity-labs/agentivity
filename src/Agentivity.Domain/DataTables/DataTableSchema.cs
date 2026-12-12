@@ -43,7 +43,7 @@ public sealed class DataTableSchema
             {
                 var hasValue = data.TryGetValue(column.Name, out var value) && value is not null;
                 if (!hasValue && column.Default is null)
-                    errors.Add($"Required column '{column.Name}' is missing or null.");
+                    errors.Add($"'{column.Name}' is required: give it a value.");
             }
         }
 
@@ -51,8 +51,8 @@ public sealed class DataTableSchema
         {
             if (!_columns.TryGetValue(key, out var col))
                 continue; // flexible schema
-            if (!col.IsValidValue(value))
-                errors.Add($"Column '{col.Name}' has invalid value for type {col.Type}.");
+            if (value is not null && col.WhyNotValid(value) is { } why)
+                errors.Add(why);
         }
 
         return errors;

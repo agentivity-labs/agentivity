@@ -32,6 +32,10 @@ public sealed partial class WorkflowEngine
             state[key] = value;
         }
 
+        // The files sent with the request (the photos of a message) go to the file input it starts with, when it was not given.
+        if (state.TryGetValue("files", out var sent))
+            WorkflowStartInputs.FillFiles(definition, state, Agentivity.Domain.Arguments.FileRef.ListFrom(sent));
+
         var predecessors = BuildPredecessorMap(definition);
 
         var remainingPredecessors = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -125,6 +129,7 @@ public sealed partial class WorkflowEngine
             try
             {
                 session = await _graphHost.SubmitAsync(orchestrator, GraphProfile.Persistent(executionStore), runControl.Token).ConfigureAwait(false);
+                _graphsGoingOn[runIdStr] = session.GraphId;
             }
             catch (OperationCanceledException) when (runControl.IsCancelled)
             {
@@ -142,6 +147,8 @@ public sealed partial class WorkflowEngine
                 // HIL suspension: WorkflowExecutionStore.SaveAsync already persisted the run state
                 // when GraphHost caught the IGraphSignalException. Update the registry and notify.
                 var hil = orchestrator.WorkflowContext.HilSuspension;
+                if (hil is not null && hil.WaitingForToken == GraphExecutionResult.SuspendedOnRequest)
+                    return PausedWithItsChild(runId, definition, state, orchestrator, hil);
                 if (hil is not null)
                 {
                     SetRunState(runIdStr, RunStatus.WaitingForInput);
@@ -168,6 +175,9 @@ public sealed partial class WorkflowEngine
                 SetRunState(runIdStr, RunStatus.Cancelled);
                 return OperationResult<WorkflowRunResult>.Failure("Workflow was cancelled.");
             }
+
+            if (graphResult.WasSuspendedOnRequest)
+                return PausedOnRequest(runId, definition, state, orchestrator);
 
             if (graphResult.OverallStatus == GraphTaskStatus.Failed)
             {
@@ -204,9 +214,54 @@ public sealed partial class WorkflowEngine
         }
         finally
         {
+            _graphsGoingOn.TryRemove(runIdStr, out _);
             // RunRepository.RemoveRun disposes the control; we also dispose here for safety
             runControl.Dispose();
         }
+    }
+
+    /// <summary>
+    /// The graph was asked to suspend (a durable pause) and has stopped: where the run stands is saved like a wait, with no step
+    /// waiting and the steps still to do pending, and the run is paused. It is taken up again from there like any wait.
+    /// </summary>
+    private OperationResult<WorkflowRunResult> PausedOnRequest(Guid runId, WorkflowEntity definition, Dictionary<string, object?> state, WorkflowGraphOrchestrator orchestrator)
+    {
+        var runIdStr = runId.ToString("D");
+        var pending = orchestrator.GetPendingNodeIds();
+        var progress = new WorkflowProgress(
+            SuspendedNodeId: string.Empty,
+            InteractionRequestId: Guid.Empty,
+            State: WorkflowStateSerializer.SerializeState(orchestrator.WorkflowContext.State),
+            ExecutedNodes: [.. orchestrator.WorkflowContext.ExecutedNodes],
+            VisitedNodes: [.. orchestrator.WorkflowContext.VisitedNodes],
+            Pending: pending,
+            RemainingPredecessors: new Dictionary<string, int>(orchestrator.GetRemainingPredecessors(), StringComparer.OrdinalIgnoreCase),
+            SuspendedAt: DateTime.UtcNow,
+            WaitingForToken: GraphExecutionResult.SuspendedOnRequest
+        );
+        GetRun(runIdStr)?.SetPayload("workflow", progress.ToRecord());
+        // The steps announced but not started go back to waiting their turn.
+        foreach (var nodeId in pending)
+            UpsertStep(runIdStr, nodeId, step => step.Status = RunStatus.Pending);
+        SetRunState(runIdStr, RunStatus.Paused);
+        Notify(runId, WorkflowRunStreamNotifications.RunUpdated(runId, reason: "paused", state: WorkflowRunState.Paused.ToString()));
+        _logger.LogInformation("Workflow {RunId} paused: {Count} step(s) to do when it is taken up again", runId, pending.Count);
+        return OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(definition, state, orchestrator.ExecutedNodes.ToList()) { Suspended = true, WaitingForToken = GraphExecutionResult.SuspendedOnRequest });
+    }
+
+    /// <summary>
+    /// A step waits for a run it called, which paused (a durable pause of the whole execution): this run is paused with it — saved
+    /// like a wait at that step, which takes the child up again when this run is taken up again.
+    /// </summary>
+    private OperationResult<WorkflowRunResult> PausedWithItsChild(Guid runId, WorkflowEntity definition, Dictionary<string, object?> state, WorkflowGraphOrchestrator orchestrator, HilSuspensionRecord hil)
+    {
+        var runIdStr = runId.ToString("D");
+        SetRunState(runIdStr, RunStatus.Paused);
+        if (!string.IsNullOrWhiteSpace(hil.NodeId))
+            UpsertStep(runIdStr, hil.NodeId, step => step.Status = RunStatus.Paused);
+        Notify(runId, WorkflowRunStreamNotifications.RunUpdated(runId, reason: "paused", state: WorkflowRunState.Paused.ToString()));
+        _logger.LogInformation("Workflow {RunId} paused with the run its step '{NodeId}' called", runId, hil.NodeId);
+        return OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(definition, state, orchestrator.ExecutedNodes.ToList()) { Suspended = true, InteractionRequestId = hil.InteractionRequestId, WaitingForToken = GraphExecutionResult.SuspendedOnRequest });
     }
 
     private async ValueTask<OperationResult<WorkflowRunResult>> ResumeExecutionLoopAsync(
@@ -225,11 +280,15 @@ public sealed partial class WorkflowEngine
     {
         var runIdStr = runId.ToString("D");
 
-        // Remove the suspended node from visited so it can be re-executed
-        visitedNodes.Remove(resumeNodeId);
+        // Remove the suspended node from visited so it can be re-executed (a durable pause has none: only steps to do)
+        var initialNodeIds = new List<string>();
+        if (!string.IsNullOrEmpty(resumeNodeId))
+        {
+            visitedNodes.Remove(resumeNodeId);
+            initialNodeIds.Add(resumeNodeId);
+        }
 
         // The resumeNodeId goes first, then any other pending nodes
-        var initialNodeIds = new List<string> { resumeNodeId };
         while (pending.Count > 0)
         {
             var next = pending.Dequeue();
@@ -275,6 +334,7 @@ public sealed partial class WorkflowEngine
         try
         {
             session = await _graphHost.SubmitAsync(orchestrator, GraphProfile.Persistent(executionStore), runControl.Token).ConfigureAwait(false);
+            _graphsGoingOn[runIdStr] = session.GraphId;
         }
         catch (OperationCanceledException) when (runControl.IsCancelled)
         {
@@ -292,6 +352,8 @@ public sealed partial class WorkflowEngine
         {
             // HIL suspension again: WorkflowExecutionStore.SaveAsync already persisted the run state.
             var hil = orchestrator.WorkflowContext.HilSuspension;
+            if (hil is not null && hil.WaitingForToken == GraphExecutionResult.SuspendedOnRequest)
+                return PausedWithItsChild(runId, definition, state, orchestrator, hil);
             if (hil is not null)
             {
                 SetRunState(runIdStr, RunStatus.WaitingForInput);
@@ -319,6 +381,9 @@ public sealed partial class WorkflowEngine
             Notify(runId, WorkflowRunStreamNotifications.RunUpdated(runId, reason: "cancelled", state: WorkflowRunState.Cancelled.ToString()), terminal: true);
             return OperationResult<WorkflowRunResult>.Failure("Workflow was cancelled.");
         }
+
+        if (graphResult.WasSuspendedOnRequest)
+            return PausedOnRequest(runId, definition, state, orchestrator);
 
         if (graphResult.OverallStatus == GraphTaskStatus.Failed)
         {

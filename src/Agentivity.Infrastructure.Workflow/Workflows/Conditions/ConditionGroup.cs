@@ -85,6 +85,10 @@ public sealed record ConditionGroup(ConditionCombinator Combinator, IReadOnlyLis
         return new ConditionGroup(combinator, rows);
     }
 
+    /// <summary>The operators a row of conditions can have, as it is written.</summary>
+    public static IReadOnlyList<string> OperatorNames { get; } =
+        ["equals", "not_equals", "contains", "not_contains", "starts_with", "ends_with", "is_empty", "is_not_empty", "is_true", "is_false", "greater_than", "less_than", "greater_than_or_equal", "less_than_or_equal"];
+
     private static ConditionOperator ParseOperator(string? raw) =>
         raw?.Trim().ToLowerInvariant() switch
         {

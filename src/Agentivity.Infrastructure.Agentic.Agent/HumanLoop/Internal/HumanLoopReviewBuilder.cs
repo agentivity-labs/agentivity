@@ -10,7 +10,11 @@ internal static class HumanLoopReviewBuilder
 
     internal static string BuildHumanReviewDisplayTitle(PendingHumanReview pendingReview) => pendingReview.Title;
 
-    internal static string? BuildHumanReviewMessage(PendingHumanReview pendingReview) => pendingReview.Kind == AgentHumanReviewKind.AskHuman && !string.IsNullOrWhiteSpace(pendingReview.Question) ? pendingReview.Question.Trim() : null;
+    // What the person reads: the question asked, or, for what the agent only delivers, the text itself.
+    internal static string? BuildHumanReviewMessage(PendingHumanReview pendingReview) =>
+        pendingReview.Kind == AgentHumanReviewKind.AskHuman && !string.IsNullOrWhiteSpace(pendingReview.Question) ? pendingReview.Question.Trim()
+        : pendingReview.Kind == AgentHumanReviewKind.Response && pendingReview.Operation == HumanInteractionOperation.Send && !string.IsNullOrWhiteSpace(pendingReview.DraftContent) ? pendingReview.DraftContent.Trim()
+        : null;
 
     internal static IReadOnlyDictionary<string, object?> BuildHumanReviewMetadata(PendingHumanReview pendingReview)
     {
@@ -181,12 +185,14 @@ internal static class HumanLoopReviewBuilder
         return string.IsNullOrWhiteSpace(structuredText) ? fallbackText : structuredText;
     }
 
-    internal static HumanReviewResumeState ResumeAskHumanReview(PendingHumanReview pendingReview, InteractionResponse response, string askHumanToolName)
+    internal static HumanReviewResumeState ResumeAskHumanReview(PendingHumanReview pendingReview, InteractionResponse response, string askHumanToolName, Agentivity.Infrastructure.Storage.Files.FilesForModel? given = null)
     {
-        var answer = HumanLoopHelper.ResolveHumanReviewAnswer(response);
+        // Values given with their types: the model reads them as the one edge to a model writes them (each named with its type,
+        // an image shown after the answer), never as a text made of them.
+        var answer = given?.Text is { Length: > 0 } valuesText ? AnswerWithValues(response, valuesText) : HumanLoopHelper.ResolveHumanReviewAnswer(response);
 
-        var structuredResponseText = BuildStructuredHumanResponseText(response, answer);
-        var continuationContext = BuildHumanLoopContinuationContext(pendingReview, response, structuredResponseText);
+        var structuredResponseText = given?.Text is { Length: > 0 } ? answer : BuildStructuredHumanResponseText(response, answer);
+        var continuationContext = given?.Text is { Length: > 0 } ? BuildValuesContinuationContext(answer) : BuildHumanLoopContinuationContext(pendingReview, response, structuredResponseText);
 
         var toolContent = pendingReview.ResultMode switch
         {
@@ -197,7 +203,7 @@ internal static class HumanLoopReviewBuilder
                     question = pendingReview.Question,
                     questionsToAsk = pendingReview.QuestionsToAsk,
                     responseText = structuredResponseText,
-                    response.Data,
+                    data = given?.Text is { Length: > 0 } ? null : response.Data,
                     response.Channel,
                     response.RespondedBy,
                     response.RespondedAt,
@@ -217,9 +223,17 @@ internal static class HumanLoopReviewBuilder
             null,
             pendingReview.AssistantDraft,
             continuationContext,
-            pendingReview.Iteration
+            pendingReview.Iteration,
+            given?.Images is { Count: > 0 } images ? images : null
         );
     }
+
+    /// <summary>What a person said, with the values they gave as the edge to a model writes them.</summary>
+    internal static string AnswerWithValues(InteractionResponse response, string valuesText) =>
+        string.IsNullOrWhiteSpace(response.ResponseText) ? valuesText : $"{response.ResponseText.Trim()}\n{valuesText}";
+
+    private static string BuildValuesContinuationContext(string answer) =>
+        $"Continuation context after recent human input:\nThe latest human clarification has been resolved: the person answered with the values below. Use them to continue; do not ask for them again.\n\n{answer}";
 
     private static string ResolveContinuationFieldLabel(InteractionField field) => !string.IsNullOrWhiteSpace(field.Label) ? field.Label.Trim() : field.Name;
 

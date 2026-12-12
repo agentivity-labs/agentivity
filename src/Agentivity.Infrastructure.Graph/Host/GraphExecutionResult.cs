@@ -19,4 +19,11 @@ namespace Agentivity.Infrastructure.Graph;
 /// Opaque token from the first suspended task, propagated up through the execution hierarchy.
 /// Null when <see cref="OverallStatus"/> is not <see cref="GraphTaskStatus.Suspended"/>.
 /// </param>
-public sealed record GraphExecutionResult(GraphId GraphId, GraphSnapshot FinalSnapshot, GraphTaskStatus OverallStatus, DateTimeOffset CompletedAt, IReadOnlyDictionary<string, object?> Outputs, string? WaitingForToken = null);
+public sealed record GraphExecutionResult(GraphId GraphId, GraphSnapshot FinalSnapshot, GraphTaskStatus OverallStatus, DateTimeOffset CompletedAt, IReadOnlyDictionary<string, object?> Outputs, string? WaitingForToken = null)
+{
+    /// <summary>The <see cref="WaitingForToken"/> of a graph suspended because it was asked to (<see cref="IGraphHost.SuspendAsync"/>), not by one of its tasks.</summary>
+    public const string SuspendedOnRequest = "graph:suspended";
+
+    /// <summary>Whether the graph ended because it was asked to suspend: it goes on from its restore point when submitted again.</summary>
+    public bool WasSuspendedOnRequest => OverallStatus == GraphTaskStatus.Suspended && WaitingForToken == SuspendedOnRequest;
+}

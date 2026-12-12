@@ -34,7 +34,7 @@ internal static class IconsEndpoints
             .WithName("ListIcons")
             .WithTags("Icons")
             .WithSummary("List the icons a user can choose from, optionally filtered by set (type) or by name (q)")
-            .Publishable(Agentivity.Infrastructure.Identity.PublishableAccess.Anyone);
+            .ForApps(Agentivity.Infrastructure.Identity.AppAccess.Anyone);
 
         return endpoints;
     }

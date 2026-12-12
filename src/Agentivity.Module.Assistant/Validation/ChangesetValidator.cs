@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Agentivity.Domain.Team;
@@ -17,16 +18,32 @@ public static class IssueSeverity
 {
     public const string Error = "error";
     public const string Warning = "warning";
+
+    /// <summary>
+    /// The errors that are still to fill in rather than wrong: a required value not given yet (a connection the person adds later,
+    /// the address of an e-mail). What they belong to is saved as it is and completed in the Studio, like any draft.
+    /// </summary>
+    public static readonly IReadOnlySet<string> ToFillIn = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "missing_required_input", MissingConnection };
+
+    /// <summary>
+    /// A connection to an account (Google, Slack, a model…) not chosen yet: the person's to choose, in the Studio or when asked, never
+    /// filled by the assistant with one of theirs on its own.
+    /// </summary>
+    public const string MissingConnection = "missing_connection";
 }
 
 /// <summary>A thing that is wrong, or probably wrong, in a draft, with what to do about it.</summary>
-public sealed record ValidationIssue(string Severity, string Code, string Message, string? EntityId = null, string? Entity = null, string? NodeId = null, string? Hint = null);
+public sealed record ValidationIssue(string Severity, string Code, string Message, string? EntityId = null, string? Entity = null, string? NodeId = null, string? Hint = null)
+{
+    /// <summary>Whether it stops a save: an error, unless it is only a value still to fill in (<see cref="IssueSeverity.ToFillIn"/>).</summary>
+    public bool BlocksSave => Severity == IssueSeverity.Error && !IssueSeverity.ToFillIn.Contains(Code);
+}
 
 /// <summary>
 /// Checks the drafts of a changeset against what the platform declares and against the platform's own structural rules.
-/// Errors stop a save; warnings are for the person to weigh.
+/// Errors stop a save, except a value still to fill in; warnings are for the person to weigh.
 /// </summary>
-public sealed class ChangesetValidator(ICapabilityRegistry registry, IEntityLookup lookup, IEnumerable<Node> nodes, IEnumerable<Agentivity.Infrastructure.Agentic.Team.ITeamOrchestratorCatalog>? orchestrators = null)
+public sealed partial class ChangesetValidator(ICapabilityRegistry registry, IEntityLookup lookup, IEnumerable<Node> nodes, IEnumerable<Agentivity.Infrastructure.Agentic.Team.ITeamOrchestratorCatalog>? orchestrators = null)
 {
     public async Task<IReadOnlyList<ValidationIssue>> ValidateAsync(Changeset changeset, CancellationToken cancellationToken = default)
     {
@@ -45,10 +62,68 @@ public sealed class ChangesetValidator(ICapabilityRegistry registry, IEntityLook
                 case EntityKinds.Team:
                     await ValidateTeamAsync(changeset, entity, snapshot, issues, cancellationToken).ConfigureAwait(false);
                     break;
+                case EntityKinds.DataTable:
+                    if ((entity.Draft["columns"] as JsonArray)?.Count is not > 0)
+                        issues.Add(Error(entity, "table_without_columns", $"The table '{entity.Name}' has no column.", hint: "Give it its columns with set_columns."));
+                    break;
+                case EntityKinds.Schedule:
+                    // What it starts may have been taken out of the work since.
+                    if (entity.Draft["targetId"]?.GetValue<string>() is not { Length: > 0 } target || !await EntityExistsAsync(changeset, target, cancellationToken).ConfigureAwait(false))
+                        issues.Add(Error(entity, "schedule_without_target", $"The schedule '{entity.Name}' starts something that is no longer there.", hint: "Point it at an agent, a team or a workflow with set_schedule target=…, or delete it."));
+                    break;
+                case EntityKinds.Webhook:
+                    if (entity.Draft["targetId"]?.GetValue<string>() is not { Length: > 0 } started || !await EntityExistsAsync(changeset, started, cancellationToken).ConfigureAwait(false))
+                        issues.Add(Error(entity, "webhook_without_target", $"The webhook '{entity.Name}' starts something that is no longer there.", hint: "Delete it and make it again for an agent, a team or a workflow that is there."));
+                    break;
             }
         }
 
         return issues;
+    }
+
+    [GeneratedRegex(@"\{\{\s*([A-Za-z_][\w-]*)\.([A-Za-z_][\w.\-\[\]]*)\s*\}\}")]
+    private static partial Regex StepValue();
+
+    [GeneratedRegex(@"\{\{\s*([^\}\n\r]+?)\s*\}\}")]
+    private static partial Regex Placeholder();
+
+    [GeneratedRegex(@"^[A-Za-z_$][\w$-]*")]
+    private static partial Regex HeadOf();
+
+    [GeneratedRegex(@"[<>=!]=?|&&|\|\||\s(and|or|not)\s")]
+    private static partial Regex Comparing();
+
+    /// <summary>Every text in a value, however deep (the rows of conditions, the fields of a structured input).</summary>
+    private static IEnumerable<string> Texts(JsonNode? value)
+    {
+        switch (value)
+        {
+            case JsonValue v when v.TryGetValue<string>(out var text):
+                yield return text;
+                break;
+            case JsonObject o:
+                foreach (var (_, child) in o)
+                    foreach (var text in Texts(child))
+                        yield return text;
+                break;
+            case JsonArray a:
+                foreach (var child in a)
+                    foreach (var text in Texts(child))
+                        yield return text;
+                break;
+        }
+    }
+
+    private static JsonNode? TryParse(string text)
+    {
+        try
+        {
+            return text.TrimStart().StartsWith('{') ? JsonNode.Parse(text) : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static ValidationIssue Error(ChangesetEntity e, string code, string message, string? nodeId = null, string? hint = null) => new(IssueSeverity.Error, code, message, e.Id, e.Name, nodeId, hint);
@@ -90,10 +165,43 @@ public sealed class ChangesetValidator(ICapabilityRegistry registry, IEntityLook
         }
     }
 
+    /// <summary>
+    /// Two tools of one kind plugged into one agent with the same prefix of tool names (the one given, or the kind's own default):
+    /// they give the agent two tools of the same name, and the agent stops at its first step. A kind whose prefix comes from what
+    /// it works on when none is given (a Data Table tool, from its table) is left out unless it is given.
+    /// </summary>
+    private static void SameToolNames(ChangesetEntity entity, JsonObject graph, List<JsonObject> graphNodes, CapabilitySnapshot snapshot, List<ValidationIssue> issues)
+    {
+        var byId = graphNodes.ToDictionary(n => n["id"]?.GetValue<string>() ?? "", StringComparer.OrdinalIgnoreCase);
+        var connections = (graph["connections"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
+        foreach (var agent in connections.Where(c => AgentToolPorts.All.Any(p => string.Equals(p.Port, c["toPort"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase))).GroupBy(c => c["to"]?.GetValue<string>() ?? "", StringComparer.OrdinalIgnoreCase))
+        {
+            var named = agent
+                .Select(c => c["from"]?.GetValue<string>() ?? "")
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(from => byId.GetValueOrDefault(from) is { } node ? (Id: from, Type: node["nodeType"]?.GetValue<string>() ?? "", Prefix: Prefix(node, snapshot)) : default)
+                .Where(t => t.Prefix is { Length: > 0 });
+            foreach (var same in named.GroupBy(t => (t.Type, Prefix: t.Prefix!.ToLowerInvariant())).Where(g => g.Count() > 1))
+            {
+                var nodes = same.Select(t => t.Id).ToList();
+                issues.Add(Error(entity, "same_tool_names", $"'{agent.Key}' has {nodes.Count} tools of the kind '{same.Key.Type}' with the same prefix '{same.First().Prefix}' ({string.Join(", ", nodes)}): they give it tools of the same name, and it stops at its first step.", nodes[0], "Give each one its own tool_name_prefix, with set_input (for example from what it works on)."));
+            }
+        }
+
+        static string? Prefix(JsonObject node, CapabilitySnapshot snapshot)
+        {
+            var declared = (snapshot.Get(CapabilityKinds.Node, node["nodeType"]?.GetValue<string>() ?? "")?.Details["inputs"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(i => i["name"]?.GetValue<string>() == "tool_name_prefix");
+            if (declared is null)
+                return null;
+            return (node["inputs"] as JsonObject)?["tool_name_prefix"]?.ToString().Trim() is { Length: > 0 } given ? given : declared["defaultValue"]?.ToString().Trim();
+        }
+    }
+
     // On the Tools port, everything is a tool; elsewhere (Knowledge), only what gives tools (a Knowledge Base).
     private bool GivesTools(string port, string? nodeType) =>
-        AgentToolPorts.All.Any(p => string.Equals(p.Port, port, StringComparison.OrdinalIgnoreCase) && p.ResourceType == ResourcePortCategory.AIAgentTool)
-        || nodes.FirstOrDefault(n => string.Equals(n.Name, nodeType, StringComparison.OrdinalIgnoreCase)) is IAgentTool;
+        // A channel is there for people first: an agent that cannot use tools still asks through it.
+        !string.Equals(port, "channel", StringComparison.OrdinalIgnoreCase) && (AgentToolPorts.All.Any(p => string.Equals(p.Port, port, StringComparison.OrdinalIgnoreCase) && p.ResourceType == ResourcePortCategory.AIAgentTool)
+        || nodes.FirstOrDefault(n => string.Equals(n.Name, nodeType, StringComparison.OrdinalIgnoreCase)) is IAgentTool);
 
     private async Task ValidateGraphAsync(Changeset changeset, ChangesetEntity entity, CapabilitySnapshot snapshot, WorkflowValidator workflowValidator, List<ValidationIssue> issues, CancellationToken ct)
     {
@@ -111,6 +219,7 @@ public sealed class ChangesetValidator(ICapabilityRegistry registry, IEntityLook
         var graphNodes = (graph["nodes"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         ModeIgnoresTools(entity, graph, graphNodes, snapshot, issues);
+        SameToolNames(entity, graph, graphNodes, snapshot, issues);
 
         foreach (var node in graphNodes)
         {
@@ -134,7 +243,11 @@ public sealed class ChangesetValidator(ICapabilityRegistry registry, IEntityLook
                 if (input["required"]?.GetValue<bool>() != true)
                     continue;
                 var present = inputs.TryGetPropertyValue(name, out var value) && !Blank(value);
-                if (!present && input["defaultValue"] is null)
+                if (present || input["defaultValue"] is not null)
+                    continue;
+                if (input["credentialsTemplateId"]?.GetValue<string>() is { Length: > 0 })
+                    issues.Add(Error(entity, IssueSeverity.MissingConnection, $"'{id}' ({capability.Name}) has no connection yet ('{name}'): the person chooses it.", id, "Connect one of the person's connections only if they asked for it; otherwise it is left for them to choose."));
+                else
                     issues.Add(Error(entity, "missing_required_input", $"'{name}' is required on '{id}' ({capability.Name}) and has no value.", id, input["description"]?.GetValue<string>()));
             }
 
@@ -156,6 +269,82 @@ public sealed class ChangesetValidator(ICapabilityRegistry registry, IEntityLook
             var to = connection["to"]?.GetValue<string>() ?? "";
             if (!ids.Contains(from) || !ids.Contains(to))
                 issues.Add(Error(entity, "dangling_connection", $"A connection goes from '{from}' to '{to}', and one of them is not in the graph."));
+        }
+
+        // What one step takes from another: a value read from a step that does not give it arrives empty when the work runs,
+        // and nothing says so then. Here it is said, with what that step does give.
+        var gives = graphNodes.ToDictionary(
+            n => n["id"]?.GetValue<string>() ?? "",
+            n => snapshot.Get(CapabilityKinds.Node, n["nodeType"]?.GetValue<string>() ?? "")?.Details is { } d && d["dynamicOutputs"] is null
+                ? (d["outputs"] as JsonArray ?? []).OfType<JsonObject>().Select(o => o["name"]?.GetValue<string>() ?? "").Where(o => o.Length > 0).ToList()
+                : null,
+            StringComparer.OrdinalIgnoreCase
+        );
+        void CheckTaken(string what, string? nodeId, string written)
+        {
+            foreach (Match match in StepValue().Matches(written))
+            {
+                var from = match.Groups[1].Value;
+                var field = match.Groups[2].Value.Split('.')[0].Split('[')[0];
+                if (!gives.TryGetValue(from, out var outputs) || outputs is not { Count: > 0 } || outputs.Contains(field, StringComparer.OrdinalIgnoreCase))
+                    continue;
+                issues.Add(
+                    Error(
+                        entity,
+                        "unknown_step_output",
+                        $"{what} takes {from}.{field}, and '{from}' gives only: {string.Join(", ", outputs)}.",
+                        nodeId,
+                        $"Read one of what '{from}' gives, or take the value from another step."
+                    )
+                );
+            }
+        }
+
+        foreach (var node in graphNodes)
+        {
+            var reader = node["id"]?.GetValue<string>() ?? "";
+            foreach (var (input, value) in node["inputs"] as JsonObject ?? [])
+            {
+                if (value is JsonValue text && text.TryGetValue<string>(out var written))
+                    CheckTaken($"'{input}' on '{reader}'", reader, written);
+                foreach (var leaf in Texts(value))
+                    CheckExpressions($"'{input}' on '{reader}'", reader, leaf);
+                if (string.Equals(input, "conditions", StringComparison.OrdinalIgnoreCase))
+                    CheckOperators(reader, value);
+            }
+        }
+
+        // {{ }} reads a value and computes nothing: "{{ read_inbox.count > 0 }}" read the count and dropped "> 0", and the If
+        // took false at every run. What names a step, or compares, and is not a path, is an error.
+        void CheckExpressions(string what, string nodeId, string written)
+        {
+            foreach (Match match in Placeholder().Matches(written))
+            {
+                var expression = match.Groups[1].Value.Trim();
+                if (!Agentivity.Infrastructure.Arguments.ArgumentValueResolver.IsInvalidExpression(expression))
+                    continue;
+                var head = HeadOf().Match(expression).Value;
+                if (!ids.Contains(head) && !Comparing().IsMatch(expression))
+                    continue;
+                issues.Add(Error(entity, "invalid_expression", $"{what} has '{match.Value}', which is not a value to read: {{{{ }}}} reads a value by its path and computes nothing.", nodeId, "Read the value alone ({{ step.field }}), and test it in a row of the If step's conditions: field, operator (greater_than, equals, is_empty…), value."));
+            }
+        }
+
+        void CheckOperators(string nodeId, JsonNode? conditions)
+        {
+            var group = conditions is JsonValue v && v.TryGetValue<string>(out var text) ? TryParse(text) : conditions;
+            foreach (var row in (group?["rows"] as JsonArray)?.OfType<JsonObject>() ?? [])
+            {
+                if (row["operator"]?.ToString() is { Length: > 0 } op && !Agentivity.Infrastructure.Workflows.Conditions.ConditionGroup.OperatorNames.Contains(op.Trim().ToLowerInvariant()))
+                    issues.Add(Error(entity, "unknown_operator", $"A condition on '{nodeId}' has the operator '{op}', which conditions do not have: it would be read as equals.", nodeId, $"Use one of: {string.Join(", ", Agentivity.Infrastructure.Workflows.Conditions.ConditionGroup.OperatorNames)}."));
+            }
+        }
+
+        // What the workflow gives to whoever calls it is read from its steps the same way, and can be as wrong.
+        foreach (var declared in (graph["outputs"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            if (declared["value"] is JsonValue value && value.TryGetValue<string>(out var written))
+                CheckTaken($"the output '{declared["name"]?.GetValue<string>()}'", null, written);
         }
 
         // References to other entities and to data tables.

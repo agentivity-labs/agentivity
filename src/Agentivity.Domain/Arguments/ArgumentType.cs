@@ -19,4 +19,19 @@ public enum ArgumentType
     /// stockée est l'ID, le Studio affiche le nom et propose un sélecteur.
     /// </summary>
     AssetRef,
+
+    /// <summary>
+    /// A file of the workspace (<see cref="Arguments.FileRef"/>): an upload, an image, a document produced. An input of this type
+    /// also takes an <see cref="Arguments.ImageRef"/>, the id of an upload, <c>{"fileId": …}</c>, a public address or a data URL.
+    /// </summary>
+    FileRef,
+
+    /// <summary>Several files of the workspace: a list of <see cref="Arguments.FileRef"/>.</summary>
+    FilesRef,
+
+    /// <summary>A day of the calendar, without a time (<see cref="DateOnly"/>).</summary>
+    Date,
+
+    /// <summary>An instant: a day and a time, with its offset (<see cref="DateTimeOffset"/>).</summary>
+    DateTime,
 }
