@@ -59,6 +59,9 @@ public sealed class RunsService
 
         var runCtx = RunContext.StartNew(ToRunKind(executable.Definition.Kind), body.EntityId, body.ExecutionId);
 
+        // What it runs carries this along, whatever its kind, so every call to a model is counted to this execution.
+        using var usage = Agentivity.Infrastructure.Core.Llm.Usage.LlmCallScope.Begin(runCtx.Execution.ExecutionId, executable.Definition.Kind.ToString().ToLowerInvariant(), body.EntityId, runCtx.Execution.SpaceId, executable.Definition.Name);
+
         return executable.Definition.Kind switch
         {
             ExecutableKind.Agent => await StartAgentRunAsync(executable, body, runCtx, eventBus, executionStore, loggerFactory, ct, runRepository),
@@ -224,6 +227,12 @@ public sealed class RunsService
                         await executionStore.SaveAsync(execution with { State = "completed", UpdatedAt = completedAt }, CancellationToken.None).ConfigureAwait(false);
                     }
                 }
+                catch (RunPausedException)
+                {
+                    // Paused durably between two of its rounds: its conversation is saved, it goes on from there when taken up again.
+                    await SetRunStateAsync(runRepository, runId, RunStatus.Paused).ConfigureAwait(false);
+                    await executionStore.SaveAsync(execution with { State = "paused", UpdatedAt = DateTimeOffset.UtcNow }, CancellationToken.None).ConfigureAwait(false);
+                }
                 catch (Exception ex)
                 {
                     logger.LogError(ex, "Agent run {RunId} failed.", runId);
@@ -244,7 +253,8 @@ public sealed class RunsService
                     eventBus.Publish(new RunEvent(RunId: runId, DefinitionId: agentId, RunKind: RunKind.Agent, Kind: RunEventKind.run_failed, EventName: "agent_run_failed", OccurredAtUtc: failedAt, Payload: new { error = ex.Message }, Terminal: true, ExecutionId: executionId, StreamId: streamId));
                 }
             },
-            CancellationToken.None
+            CancellationToken.None,
+            kind: "agent"
         );
 
         return Results.Accepted($"/api/v1/runs/{runId}", BuildResponse(runId, executionId, agentId, "agent", "running", createdAt));
@@ -308,7 +318,8 @@ public sealed class RunsService
                     await executionStore.SaveAsync(execution with { State = "failed", UpdatedAt = DateTimeOffset.UtcNow }, CancellationToken.None).ConfigureAwait(false);
                 }
             },
-            CancellationToken.None
+            CancellationToken.None,
+            kind: "team"
         );
 
         return Results.Accepted($"/api/v1/runs/{runId}", BuildResponse(runId, executionId, teamId, "team", "running", createdAt));
@@ -364,7 +375,8 @@ public sealed class RunsService
                     await executionStore.SaveAsync(execution with { State = "failed", UpdatedAt = DateTimeOffset.UtcNow }, CancellationToken.None).ConfigureAwait(false);
                 }
             },
-            CancellationToken.None
+            CancellationToken.None,
+            kind: "workflow"
         );
 
         return Results.Accepted($"/api/v1/runs/{runIdGuid}", BuildResponse(runIdGuid.ToString(), executionId, workflowId, "workflow", "running", createdAt));

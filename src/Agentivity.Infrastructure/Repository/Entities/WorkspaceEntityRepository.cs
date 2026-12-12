@@ -137,6 +137,12 @@ public sealed class WorkspaceEntityRepository<TEntity> : IEntityRepository<TEnti
 
     // ── Folders ───────────────────────────────────────────────────────────
 
+    public async ValueTask<string?> FolderOfAsync(string id, CancellationToken cancellationToken = default)
+    {
+        var kept = await _store.GetAsync(_objectType, id, cancellationToken).ConfigureAwait(false);
+        return kept.Success ? kept.Value?.Metadata.FolderId : null;
+    }
+
     public ValueTask<IReadOnlyList<WorkspaceFolder>> ListFoldersAsync(string? parentFolderId = null, CancellationToken cancellationToken = default) => _store.ListFoldersAsync(_objectType, parentFolderId, cancellationToken);
 
     public ValueTask<StorageResult<WorkspaceFolder>> CreateFolderAsync(string name, string? parentFolderId = null, CancellationToken cancellationToken = default) => _store.CreateFolderAsync(_objectType, name, parentFolderId, cancellationToken);

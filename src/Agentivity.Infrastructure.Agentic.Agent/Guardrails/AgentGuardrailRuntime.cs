@@ -61,10 +61,15 @@ public sealed class AgentGuardrailRuntime
                 case AgentGuardrailAction.Block:
                     isBlocked = true;
                     break;
-                case AgentGuardrailAction.Rewrite when guardrail.Kind == AgentGuardrailKind.Keyword && !string.IsNullOrWhiteSpace(guardrail.ReplacementText):
+                case AgentGuardrailAction.Rewrite when guardrail.Kind == AgentGuardrailKind.Keyword && guardrail.ReplacementText is not null:
                     // Rewrite only makes sense for a literal match — Moderation/LlmJudge guardrails
                     // know THAT content is flagged, not which exact substring to replace.
-                    currentContent = Replace(currentContent, guardrail.MatchText, guardrail.ReplacementText!, guardrail.IgnoreCase);
+                    //
+                    // An empty replacement is a removal — the way one says "take this out", and the most common rewrite there
+                    // is. It used to be refused along with a missing one, so the guardrail matched,
+                    // reported its match, and left the content exactly as it was: the one case where a rewrite does nothing is
+                    // the one people reach for first.
+                    currentContent = Replace(currentContent, guardrail.MatchText, guardrail.ReplacementText, guardrail.IgnoreCase);
                     break;
             }
 
@@ -161,17 +166,31 @@ public sealed class AgentGuardrailRuntime
 
     private static string Replace(string content, string matchText, string replacementText, bool ignoreCase)
     {
+        if (string.IsNullOrEmpty(matchText))
+            return content;
+
         if (!ignoreCase)
         {
             return content.Replace(matchText, replacementText, StringComparison.Ordinal);
         }
 
-        var index = content.IndexOf(matchText, StringComparison.OrdinalIgnoreCase);
-        if (index < 0)
+        // Every occurrence, as the case-sensitive path does: it used to stop after the first, so the same guardrail took out one
+        // backtick of a fenced block and left the other five — and which of the two it was came down to the case box.
+        var builder = new System.Text.StringBuilder();
+        var from = 0;
+        while (true)
         {
-            return content;
+            var index = content.IndexOf(matchText, from, StringComparison.OrdinalIgnoreCase);
+            if (index < 0)
+                break;
+
+            builder.Append(content, from, index - from).Append(replacementText);
+            from = index + matchText.Length;
         }
 
-        return string.Concat(content.AsSpan(0, index), replacementText, content.AsSpan(index + matchText.Length));
+        if (from == 0)
+            return content;
+
+        return builder.Append(content, from, content.Length - from).ToString();
     }
 }

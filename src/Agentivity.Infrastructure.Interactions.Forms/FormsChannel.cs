@@ -61,7 +61,7 @@ public sealed class FormsChannel : IInteractionChannel, IHumanInteractionChannel
                             "properties": {
                               "name": { "type": "string" },
                               "label": { "type": "string" },
-                              "type": { "type": "string", "enum": ["Text", "MultilineText", "Number", "Boolean", "Choice", "Date", "File"] },
+                              "type": { "type": "string", "enum": ["Text", "MultilineText", "Number", "Boolean", "Choice", "Date", "File", "Image", "Images", "Files"] },
                               "required": { "type": "boolean" },
                               "hint": { "type": "string" },
                               "defaultValue": { "description": "Pre-filled value shown in the field. For Number fields use a plain number (e.g. 7, not '7%'). For Boolean use true/false. For Choice use one of the options." },

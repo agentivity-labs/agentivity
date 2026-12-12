@@ -37,7 +37,7 @@ public sealed class AudioCacheCleanupService : BackgroundService
 
                     if (deletedCount > 0)
                     {
-                        var (fileCount, totalSize) = _cacheService.GetCacheStats();
+                        var (fileCount, totalSize) = await _cacheService.GetCacheStatsAsync(stoppingToken).ConfigureAwait(false);
                         _logger.LogInformation("Audio cache cleanup completed. Deleted: {DeletedCount}, Remaining: {FileCount} files ({TotalSizeMB:F2} MB)", deletedCount, fileCount, totalSize / (1024.0 * 1024.0));
                     }
                 }

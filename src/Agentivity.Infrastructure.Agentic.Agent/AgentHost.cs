@@ -6,6 +6,7 @@ using Agentivity.Infrastructure.Core.Llm;
 using Agentivity.Infrastructure.Core.Llm.Moderation;
 using Agentivity.Infrastructure.Execution.Executable;
 using Agentivity.Infrastructure.Execution.Runs;
+using Agentivity.Infrastructure.Workflows.Interactions;
 
 namespace Agentivity.Infrastructure.Agentic.Agent;
 
@@ -159,7 +160,7 @@ public sealed partial class AgentHost
         // ── 1. Tool catalog ───────────────────────────────────────────────────
         var connectedToolDefs = modeRuntime.Capabilities.UsesConnectedTools ? await toolsProxy.ListConnectedToolsAsync(ct).ConfigureAwait(false) : (IReadOnlyList<JsonObject>)[];
 
-        var turnConclusionTool = toolsProxy.GetTurnConclusionTool() ?? TurnConclusionFactory.CreateDefault(toolsProxy.AllowsNeedsInput);
+        var turnConclusionTool = toolsProxy.GetTurnConclusionTool() ?? TurnConclusionFactory.CreateDefault(toolsProxy.AllowsNeedsInput, offersJobFinished: context.Parent is null && context.Kind == Agentivity.Observability.Contracts.Events.RunKind.Agent);
 
         // AG-UI custom widgets (app-declared on the chat channel) aren't part of this list — they
         // reach the LLM as interact_with_human content-block options, already folded into
@@ -197,7 +198,12 @@ public sealed partial class AgentHost
         // own private TranscriptScope for a standalone/workflow agent, or the team's shared scope
         // for a team member (so a member automatically sees what every other member has done, and
         // its own turns compact into the same scope everyone else reads from).
-        var messages = AgentConversationBuilder.BuildInitialMessages(systemPrompt, prompt, executionPolicySystemPrompt, agentWorkspacePrompt, humanLoopSystemPrompt, (context.LastTranscriptSummary ?? string.Empty), sessionContext.RestoredMessages, appendPrompt: pendingHumanReview is null, teamContextPrompt: context.TeamContextPrompt, images: images);
+        // Taken up again after a durable pause, it goes on with its conversation: its input is already in it.
+        // A turn that waited with one of its tools goes on with the calls it stopped on: its input is already in its conversation.
+        var waitingToolCalls = TakeWaitingToolCalls(sessionContext);
+        var appendPrompt = pendingHumanReview is null && waitingToolCalls.Count == 0 && !(context.GoesOnFromPause && sessionContext.RestoredMessages.Count > 0);
+        context.GoesOnFromPause = false;
+        var messages = AgentConversationBuilder.BuildInitialMessages(systemPrompt, prompt, executionPolicySystemPrompt, agentWorkspacePrompt, humanLoopSystemPrompt, (context.LastTranscriptSummary ?? string.Empty), sessionContext.RestoredMessages, appendPrompt: appendPrompt, teamContextPrompt: context.TeamContextPrompt, images: images);
 
         var requiresStructuredResponseFinalization = allToolDefs.Count > 0 && !string.IsNullOrWhiteSpace(responseSchema);
 
@@ -240,7 +246,7 @@ public sealed partial class AgentHost
                 clarificationSnapshot,
                 (context.LastTranscriptSummary ?? string.Empty),
                 sessionContext.RestoredMessages.Count,
-                appendPrompt: pendingHumanReview is null,
+                appendPrompt: appendPrompt,
                 includeContinuationContext: false
             )
         );
@@ -248,6 +254,9 @@ public sealed partial class AgentHost
         // ── 5. HIL resume ─────────────────────────────────────────────────────
         var executedToolCalls = new List<AgentToolExecution>();
         var resumeState = await hilProxy.TryResumeAsync(sessionContext, messages, reusableToolNames, ct).ConfigureAwait(false);
+        // The calls a tool waited on are made again, as the calls left after a question to a person are.
+        if (resumeState.PendingToolCalls.Count == 0 && waitingToolCalls.Count > 0)
+            resumeState = resumeState with { PendingToolCalls = waitingToolCalls };
 
         string? finalResponse = null;
         var finishReason = resumeState.FinishReason ?? string.Empty;
@@ -267,7 +276,7 @@ public sealed partial class AgentHost
                 clarificationSnapshot,
                 (context.LastTranscriptSummary ?? string.Empty),
                 sessionContext.RestoredMessages.Count,
-                appendPrompt: pendingHumanReview is null,
+                appendPrompt: appendPrompt,
                 includeContinuationContext: !string.IsNullOrWhiteSpace(resumeState.ContinuationContext)
             )
         );
@@ -319,11 +328,35 @@ public sealed partial class AgentHost
         // ── 8. Execute mode runtime ───────────────────────────────────────────
         if (finalResponse is null)
         {
-            var result = await modeRuntime.ExecuteAsync(agentConfig, agentRunState, ports, this, ct).ConfigureAwait(false);
+            AgentRunResult result;
+            try
+            {
+                result = await modeRuntime.ExecuteAsync(agentConfig, agentRunState, ports, this, ct).ConfigureAwait(false);
+            }
+            catch (Exception stop) when (stop is WorkflowWaitException or RunPausedException)
+            {
+                // The turn stops, to be taken up again (a step of a workflow that waits, a durable pause): where it stands goes
+                // with its run.
+                RunConversation.Keep(context, agentRunState.SessionContext, agentRunState.Messages);
+                throw;
+            }
             finalResponse = result.Response;
             finishReason = result.FinishReason;
             executedIterations = result.ExecutedIterations;
         }
+
+        // An agent that waits for a person says so in its state rather than by stopping: where it stands goes with its run too.
+        // Any other end closes the turn.
+        // An agent on its own with no session of its own keeps what was said too: the conversation goes on with the next message.
+        if (agentRunState.Status == ExecutableStatus.WaitingFor)
+            RunConversation.Keep(context, agentRunState.SessionContext, agentRunState.Messages, agentRunState.WaitingToolCalls.Count > 0 ? new Dictionary<string, object?> { [WaitingToolCallsKey] = agentRunState.WaitingToolCalls } : null);
+        else if (context.Parent is null && context.Kind == Agentivity.Observability.Contracts.Events.RunKind.Agent && !agentRunState.SessionContext.Enabled)
+            RunConversation.KeepForTheNextMessage(context, agentRunState.Messages);
+        else
+            RunConversation.Forget(context);
+
+        if (agentRunState.JobFinished)
+            context.Top.JobFinished = true;
 
         // ── 9. Finalize response ──────────────────────────────────────────────
         // A turn that ended in a HIL suspension or a handoff legitimately has an empty
@@ -344,6 +377,7 @@ public sealed partial class AgentHost
             TotalTokensUsed = agentRunState.TraceMetadata.BudgetState.TotalTokensUsed,
             OrchestrationHint = agentRunState.OrchestrationHint,
             OrchestrationAction = agentRunState.OrchestrationAction,
+            OrchestrationActivity = agentRunState.OrchestrationActivity,
             OrchestrationNotes = agentRunState.OrchestrationNotes.ToList(),
             Status = agentRunState.Status,
             WaitingForToken = agentRunState.WaitingForToken,
@@ -384,6 +418,9 @@ public sealed partial class AgentHost
         ArgumentNullException.ThrowIfNull(sessionProxy);
         ArgumentNullException.ThrowIfNull(context);
 
+        // A turn taken up again goes on from where its run says it stopped, not from what its session kept.
+        sessionContext = RunConversation.TakeUp(context, sessionContext);
+
         var agentResult = await RunAsync(systemPrompt, prompt, responseSchema, modeRuntime, runtimeArguments, runtimeParameters, resolvedPolicies, resolvedGuardrails, persistSession, sessionContext, toolsProxy, hilProxy, traceProxy, runtimePort, contextServices, context, ct, images)
             .ConfigureAwait(false);
 
@@ -404,6 +441,23 @@ public sealed partial class AgentHost
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
+
+    /// <summary>Where the state of a turn keeps the tool calls it stopped on while a tool waited (a workflow that asks a person).</summary>
+    internal const string WaitingToolCallsKey = "agent.waiting_tool_calls";
+
+    /// <summary>The tool calls the turn stopped on, taken out of its state to be made again; none when it did not stop on any.</summary>
+    private static IReadOnlyList<AgentPendingToolCall> TakeWaitingToolCalls(SessionContext session)
+    {
+        if (session.State.Metadata is not { } state || !state.Remove(WaitingToolCallsKey, out var kept) || kept is null)
+            return [];
+        return kept switch
+        {
+            IReadOnlyList<AgentPendingToolCall> calls => calls,
+            System.Text.Json.JsonElement json => System.Text.Json.JsonSerializer.Deserialize<List<AgentPendingToolCall>>(json, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)) ?? [],
+            _ => [],
+        };
+    }
+
 
     /// <summary>
     /// Builds a human-readable snapshot of the prompt context layers injected at a given iteration.

@@ -1,6 +1,9 @@
 using Agentivity.Infrastructure.Agentic;
 using Agentivity.Infrastructure.Agentic.Team;
+using Agentivity.Infrastructure.Catalogue;
 using Agentivity.Infrastructure.Http;
+using Agentivity.Infrastructure.Repository.Entities;
+using Agentivity.Infrastructure.Workflows;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -12,7 +15,8 @@ namespace Agentivity.Host.Agentic;
 
 /// <summary>
 /// Library-level endpoints: browse, folders, and orchestrators.
-/// Routes: /api/v1/agentic/browse, /api/v1/agentic/folders, /api/v1/agentic/orchestrators
+/// Routes: /api/v1/library/browse and /api/v1/library/folders for agents, teams and workflows in one tree; /api/v1/agentic/browse,
+/// /api/v1/agentic/folders, /api/v1/agentic/orchestrators. The folders are the same ones under both.
 /// </summary>
 internal static class AgenticLibraryEndpoints
 {
@@ -25,8 +29,12 @@ internal static class AgenticLibraryEndpoints
         var group = endpoints.MapV1().MapGroup("/agentic").WithTags("Agentic Library");
 
         MapBrowse(group);
-        MapFolders(group);
+        MapFolders(group, "Agentic", Base);
         MapOrchestrators(group);
+
+        var library = endpoints.MapV1().MapGroup("/library").WithTags("Library");
+        MapLibraryBrowse(library);
+        MapFolders(library, "Library", "/api/v1/library");
 
         return endpoints;
     }
@@ -47,9 +55,67 @@ internal static class AgenticLibraryEndpoints
             .WithSummary("Browse the agentic library tree");
     }
 
+    private static void MapLibraryBrowse(RouteGroupBuilder g)
+    {
+        g.MapGet(
+                "/browse",
+                async ([FromQuery] string? folderId, [FromServices] IAgenticRepository agentic, [FromServices] IEntityRepository<WorkflowEntity> workflows, CancellationToken ct) =>
+                {
+                    var level = await agentic.BrowseAsync(folderId, ct).ConfigureAwait(false);
+                    var flows = await workflows.BrowseAsync(folderId, ct).ConfigureAwait(false);
+                    return Results.Ok(new CatalogBrowseResult(level.Current, level.Folders, [.. level.Items, .. flows.Items.Select(i => i with { Type = "workflow" })]));
+                }
+            )
+            .WithName("BrowseLibrary")
+            .WithSummary("Browse the agents, teams and workflows of the library");
+
+        // A search looks in every folder, not only the one open: walking the tree level by level, as browsing does.
+        g.MapGet(
+                "/search",
+                async ([FromQuery] string? q, [FromServices] IAgenticRepository agentic, [FromServices] IEntityRepository<WorkflowEntity> workflows, CancellationToken ct) =>
+                {
+                    var query = q?.Trim();
+                    var hits = new List<LibrarySearchHit>();
+                    if (string.IsNullOrEmpty(query))
+                        return Results.Ok(new { items = hits });
+
+                    var next = new Queue<(string? FolderId, string Path)>([(null, string.Empty)]);
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    while (next.Count > 0 && hits.Count < MaxSearchHits)
+                    {
+                        var (folderId, path) = next.Dequeue();
+                        var level = await agentic.BrowseAsync(folderId, ct).ConfigureAwait(false);
+                        var flows = await workflows.BrowseAsync(folderId, ct).ConfigureAwait(false);
+                        foreach (var item in level.Items.Concat(flows.Items.Select(i => i with { Type = "workflow" })))
+                        {
+                            if (Matches(item, query))
+                                hits.Add(new LibrarySearchHit(item.Id, item.Name, item.Type, item.UpdatedAt, item.Role, folderId, item.Tags, path));
+                        }
+                        foreach (var folder in level.Folders.Where(f => seen.Add(f.Id)))
+                            next.Enqueue((folder.Id, path.Length == 0 ? folder.Name : $"{path} / {folder.Name}"));
+                    }
+
+                    return Results.Ok(new { items = hits.Take(MaxSearchHits) });
+                }
+            )
+            .WithName("SearchLibrary")
+            .WithSummary("Find agents, teams and workflows by name, description or id, in every folder of the library");
+    }
+
+    private const int MaxSearchHits = 200;
+
+    private static bool Matches(CatalogBrowseItem item, string query) =>
+        item.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || (item.Role?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
+        || item.Id.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || item.Type.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>An item a search found, with the folders it is in ("Showcase / Media Content Creator"; empty at the top).</summary>
+    private sealed record LibrarySearchHit(string Id, string Name, string Type, DateTimeOffset UpdatedAt, string? Role, string? FolderId, IReadOnlyList<string>? Tags, string Path);
+
     // ── Folders ───────────────────────────────────────────────────────────────
 
-    private static void MapFolders(RouteGroupBuilder g)
+    private static void MapFolders(RouteGroupBuilder g, string label, string basePath)
     {
         g.MapGet(
                 "/folders",
@@ -59,7 +125,7 @@ internal static class AgenticLibraryEndpoints
                     return Results.Ok(folders);
                 }
             )
-            .WithName("ListAgenticFolders")
+            .WithName($"List{label}Folders")
             .WithSummary("List folders in the agentic library");
 
         g.MapPost(
@@ -67,10 +133,10 @@ internal static class AgenticLibraryEndpoints
                 async (CreateFolderRequest body, [FromServices] IAgenticRepository repo, CancellationToken ct) =>
                 {
                     var result = await repo.CreateFolderAsync(body.Name, body.ParentFolderId, ct).ConfigureAwait(false);
-                    return result.Success ? Results.Created($"{Base}/folders/{result.Value!.FolderId}", result.Value) : Results.Problem(result.Error, statusCode: 422);
+                    return result.Success ? Results.Created($"{basePath}/folders/{result.Value!.FolderId}", result.Value) : Results.Problem(result.Error, statusCode: 422);
                 }
             )
-            .WithName("CreateAgenticFolder")
+            .WithName($"Create{label}Folder")
             .WithSummary("Create a folder in the agentic library");
 
         g.MapPost(
@@ -81,7 +147,7 @@ internal static class AgenticLibraryEndpoints
                     return result.Success ? Results.NoContent() : Results.Problem(result.Error, statusCode: 422);
                 }
             )
-            .WithName("RenameAgenticFolder")
+            .WithName($"Rename{label}Folder")
             .WithSummary("Rename a folder");
 
         g.MapDelete(
@@ -92,7 +158,7 @@ internal static class AgenticLibraryEndpoints
                     return result.Success ? Results.NoContent() : Results.Problem(result.Error, statusCode: 422);
                 }
             )
-            .WithName("DeleteAgenticFolder")
+            .WithName($"Delete{label}Folder")
             .WithSummary("Delete a folder");
 
         g.MapPost(
@@ -103,7 +169,7 @@ internal static class AgenticLibraryEndpoints
                     return result.Success ? Results.NoContent() : Results.Problem(result.Error, statusCode: 422);
                 }
             )
-            .WithName("MoveAgenticFolder")
+            .WithName($"Move{label}Folder")
             .WithSummary("Move a folder to another parent");
     }
 

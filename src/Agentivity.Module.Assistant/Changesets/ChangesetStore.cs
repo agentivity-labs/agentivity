@@ -81,12 +81,15 @@ public sealed class WorkspaceChangesetStore : IChangesetStore
     private readonly ILogger<WorkspaceChangesetStore> _logger;
     private readonly SemaphoreSlim _takingOver = new(1, 1);
     private readonly Func<string?>? _caller;
+    private readonly WorkspaceChanges? _changes;
     private volatile bool _takenOver;
 
     /// <param name="caller">The person who calls (<see cref="ChangesetOwnership.Of"/>): each sees only their own drafts.</param>
-    public WorkspaceChangesetStore(IWorkspaceObjectStore store, IWorkspaceObjectStore takeOvers, string legacyFolder, ILogger<WorkspaceChangesetStore> logger, Func<string?>? caller = null)
+    /// <param name="changes">Where a piece of work kept is said to its owner's open pages, so a turn added elsewhere (the API, another tab) shows at once.</param>
+    public WorkspaceChangesetStore(IWorkspaceObjectStore store, IWorkspaceObjectStore takeOvers, string legacyFolder, ILogger<WorkspaceChangesetStore> logger, Func<string?>? caller = null, WorkspaceChanges? changes = null)
     {
         _caller = caller;
+        _changes = changes;
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _takeOvers = takeOvers ?? throw new ArgumentNullException(nameof(takeOvers));
         _legacyFolder = legacyFolder ?? throw new ArgumentNullException(nameof(legacyFolder));
@@ -111,7 +114,8 @@ public sealed class WorkspaceChangesetStore : IChangesetStore
         Validate(id);
         await TakeOverOnceAsync(cancellationToken).ConfigureAwait(false);
         var kept = await _store.GetAsync(ChangesetType, id, cancellationToken).ConfigureAwait(false);
-        return kept.Success && Read(kept.Value!) is { } changeset && ChangesetOwnership.Sees(changeset, Caller) ? changeset : null;
+        // A piece of work opens in the space it belongs to, as it is listed there: never from another one.
+        return kept.Success && Agentivity.Infrastructure.Identity.SpaceScope.Shows(kept.Value!.Metadata.SpaceId) && Read(kept.Value!) is { } changeset && ChangesetOwnership.Sees(changeset, Caller) ? changeset : null;
     }
 
     private string? Caller => _caller?.Invoke();
@@ -124,15 +128,26 @@ public sealed class WorkspaceChangesetStore : IChangesetStore
         changeset.UpdatedAt = DateTimeOffset.UtcNow;
         changeset.OwnerId ??= Caller;
         await KeepAsync(changeset, cancellationToken).ConfigureAwait(false);
+        if (_changes is not null)
+        {
+            var kept = await _store.GetAsync(ChangesetType, changeset.Id, cancellationToken).ConfigureAwait(false);
+            _changes.Publish(new WorkspaceChange(WorkspaceChange.Saved, ListedAs, changeset.Id, kept.Success ? kept.Value?.Metadata.SpaceId : null, OwnerId: changeset.OwnerId));
+        }
     }
+
+    /// <summary>The name the open pages know a piece of work of the assistant by, in what changes.</summary>
+    public const string ListedAs = "assistant";
 
     public async Task<bool> DeleteAsync(string id, CancellationToken cancellationToken = default)
     {
         Validate(id);
         await TakeOverOnceAsync(cancellationToken).ConfigureAwait(false);
-        if (await GetAsync(id, cancellationToken).ConfigureAwait(false) is null)
+        if (await GetAsync(id, cancellationToken).ConfigureAwait(false) is not { } gone)
             return false;
-        return (await _store.DeleteAsync(ChangesetType, id, cancellationToken).ConfigureAwait(false)).Success;
+        var deleted = (await _store.DeleteAsync(ChangesetType, id, cancellationToken).ConfigureAwait(false)).Success;
+        if (deleted)
+            _changes?.Publish(new WorkspaceChange(WorkspaceChange.Deleted, ListedAs, id, Agentivity.Infrastructure.Identity.SpaceScope.CurrentSpaceId, OwnerId: gone.OwnerId));
+        return deleted;
     }
 
     // The id names the object, and some workspace modules make a file of it: only what a generated identifier is made of is accepted.

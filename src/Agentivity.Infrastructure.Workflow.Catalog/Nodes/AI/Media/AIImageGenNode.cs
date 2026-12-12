@@ -97,7 +97,7 @@ public sealed class AIImageGenNode : BaseAINode
         );
         DefineChoice(
             "mode",
-            [("thumbnail", "Thumbnail"), ("article", "Article"), ("pedagogical", "Pedagogical"), ("social", "Social Media")],
+            [("thumbnail", "Thumbnail"), ("article", "Article"), ("pedagogical", "Pedagogical"), ("social", "Social Media"), ("as_written", "As written")],
             "Generation mode",
             "pedagogical",
             ui: new ArgumentUiMetadata
@@ -132,7 +132,7 @@ public sealed class AIImageGenNode : BaseAINode
         if (simulation)
         {
             services.PublishStatus("Simulation mode enabled - returning placeholder image");
-            ImageRef placeholder = GeneratePlaceholderImage(instructions, size, mode);
+            ImageRef placeholder = await GeneratePlaceholderImageAsync(instructions, size, mode);
             return CreateSingleImageResult(placeholder);
         }
 
@@ -142,11 +142,24 @@ public sealed class AIImageGenNode : BaseAINode
         string? model = binding.GetString("model");
         string? qualityOverride = binding.GetString("quality");
         string? style = binding.GetString("style");
+        IReadOnlyDictionary<string, System.Text.Json.JsonElement>? extraParameters = ExtraParametersOf(binding.GetString("extra_parameters"));
+        // A Recraft Model says its options as fields: they go first, what is written as JSON over them.
+        if (binding.SourceNode.NodeType == Models.RecraftModelNode.NodeType)
+        {
+            style = null;
+            var recraft = new Dictionary<string, System.Text.Json.JsonElement>(Models.RecraftModelNode.ParametersOf(binding), StringComparer.Ordinal);
+            foreach (var (name, value) in extraParameters ?? new Dictionary<string, System.Text.Json.JsonElement>())
+                recraft[name] = recraft.TryGetValue(name, out var field) ? Merged(field, value) : value;
+            extraParameters = recraft;
+        }
 
         services.PublishStatus($"Generating {count} image(s) with mode '{mode}', size '{size}'...");
 
         // Build the formatted prompt based on mode
-        string formattedPrompt = mode.Equals("thumbnail", StringComparison.OrdinalIgnoreCase) ? BuildThumbnailPrompt(instructions, imageContext) : BuildPedagogicalPrompt(instructions, imageContext);
+        // "As written": the description goes to the provider as it is, with nothing around it (some take a short one only: Recraft, 1000 characters).
+        string formattedPrompt = mode.Equals("as_written", StringComparison.OrdinalIgnoreCase)
+            ? string.IsNullOrWhiteSpace(imageContext) ? instructions : $"{instructions}\n\n{imageContext}"
+            : mode.Equals("thumbnail", StringComparison.OrdinalIgnoreCase) ? BuildThumbnailPrompt(instructions, imageContext) : BuildPedagogicalPrompt(instructions, imageContext);
 
         // Determine quality based on mode, resource override, or default
         string quality = qualityOverride ?? (mode.Equals("thumbnail", StringComparison.OrdinalIgnoreCase) ? "medium" : "high");
@@ -161,6 +174,7 @@ public sealed class AIImageGenNode : BaseAINode
             Count = count,
             Model = model,
             Style = style,
+            ExtraParameters = extraParameters,
         };
 
         services.PublishStatus($"Calling image generation provider: {_imageClient.ProviderName}...");
@@ -202,16 +216,45 @@ public sealed class AIImageGenNode : BaseAINode
         return CreateSingleImageResult(imagesRef.First!);
     }
 
+    /// <summary>The provider's own parameters, written as a JSON object on the model; an error that says why when it is not one.</summary>
+    internal static IReadOnlyDictionary<string, System.Text.Json.JsonElement>? ExtraParametersOf(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                throw new InvalidOperationException("The extra parameters of the Image Gen Model must be a JSON object, such as {\"style\": \"digital_illustration\"}.");
+            return document.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone(), StringComparer.Ordinal);
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            throw new InvalidOperationException($"The extra parameters of the Image Gen Model are not valid JSON: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="over"/> written over <paramref name="under"/>: two objects are joined, what both name taken from
+    /// <paramref name="over"/> (a <c>controls</c> written as JSON keeps the colours of the fields); anything else is replaced.
+    /// </summary>
+    internal static System.Text.Json.JsonElement Merged(System.Text.Json.JsonElement under, System.Text.Json.JsonElement over)
+    {
+        if (under.ValueKind != System.Text.Json.JsonValueKind.Object || over.ValueKind != System.Text.Json.JsonValueKind.Object)
+            return over;
+
+        var joined = under.EnumerateObject().ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+        foreach (var property in over.EnumerateObject())
+            joined[property.Name] = joined.TryGetValue(property.Name, out var existing) ? Merged(existing, property.Value) : property.Value;
+        return System.Text.Json.JsonSerializer.SerializeToElement(joined);
+    }
+
     private NodeResult CreateSingleImageResult(ImageRef imageRef)
     {
         return NodeResult.Create().AddImageRef("image", imageRef);
     }
 
-    private ImageRef GeneratePlaceholderImage(string instructions, string size, string mode)
-    {
-        ImageRef imageRef = _cacheService.GetOrCreatePlaceholder(size);
-        return imageRef;
-    }
+    private ValueTask<ImageRef> GeneratePlaceholderImageAsync(string instructions, string size, string mode) => _cacheService.GetOrCreatePlaceholderAsync(size);
 
     private static string BuildThumbnailPrompt(string instructions, string imageContext)
     {

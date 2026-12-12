@@ -178,7 +178,8 @@ internal sealed class CapabilityRegistryWarmup : IHostedService
 
             // The meaning index is built in the background (it may have to load or download a model): until it is ready,
             // searches use words alone, and the launch does not wait.
-            _ = Task.Run(
+            _ = Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Run(
+                "capabilities.index",
                 async () =>
                 {
                     var status = await _registry.PrepareSemanticAsync(CancellationToken.None);

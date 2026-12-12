@@ -35,13 +35,19 @@ public abstract class DisplayNode : ToolNode
     /// <summary>Reads this node's own value-typed input (declared by the subclass) off the resolved config.</summary>
     protected abstract object? ResolveValue(NodeConfig config);
 
+    /// <summary>
+    /// Reads the value when that needs work of its own (an image given as bytes is stored first), and shows it elsewhere than on the
+    /// node when the step is asked to. By default: <see cref="ResolveValue"/>.
+    /// </summary>
+    protected virtual ValueTask<object?> ResolveValueAsync(NodeConfig config, WorkflowRunServices services, CancellationToken cancellationToken) => ValueTask.FromResult(ResolveValue(config));
+
     /// <summary>Writes the resolved value to the <c>value</c> output (declared by the subclass) in its native shape.</summary>
     protected abstract void WriteValueOutput(NodeResult result, object? value);
 
-    public sealed override ValueTask<NodeResult> ExecuteAsync(NodeConfig config, WorkflowRunServices services, CancellationToken cancellationToken = default)
+    public sealed override async ValueTask<NodeResult> ExecuteAsync(NodeConfig config, WorkflowRunServices services, CancellationToken cancellationToken = default)
     {
         var result = NodeResult.Create();
-        WriteValueOutput(result, ResolveValue(config));
-        return ValueTask.FromResult(result);
+        WriteValueOutput(result, await ResolveValueAsync(config, services, cancellationToken).ConfigureAwait(false));
+        return result;
     }
 }

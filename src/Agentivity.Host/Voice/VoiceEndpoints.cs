@@ -2,6 +2,7 @@ using Agentivity.Infrastructure.Http;
 using Agentivity.Infrastructure.Models;
 using Agentivity.Infrastructure.Workflow.Catalog.Services.AI;
 using Agentivity.Infrastructure.Workflow.Services;
+using Agentivity.Infrastructure.Workflow.Services.CredentialsManagement;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
@@ -30,23 +31,23 @@ public static class VoiceEndpoints
 
         v1.MapGet(
             "/voice/status",
-            async (AppSettingsService appSettingsService, CancellationToken ct) =>
+            async (AppSettingsService appSettingsService, CredentialsService credentials, CancellationToken ct) =>
             {
                 AppSettings appSettings = await appSettingsService.GetAsync(ct);
-                return Results.Ok(new { available = IsConfigured(appSettings.SpeechToText) });
+                return Results.Ok(new { available = await IsConfiguredAsync(appSettings.SpeechToText, credentials, ct) });
             }
         )
             .WithSummary("Check whether voice dictation is available");
 
         v1.MapPost(
             "/voice/transcribe",
-            async (HttpContext httpContext, AppSettingsService appSettingsService, SpeechToTextService speechToTextService, CancellationToken ct) =>
+            async (HttpContext httpContext, AppSettingsService appSettingsService, SpeechToTextService speechToTextService, CredentialsService credentials, CancellationToken ct) =>
             {
                 AppSettings appSettings = await appSettingsService.GetAsync(ct);
                 SpeechToTextSettings settings = appSettings.SpeechToText;
-                if (!IsConfigured(settings))
+                if (!await IsConfiguredAsync(settings, credentials, ct))
                 {
-                    return ApiError(StatusCodes.Status503ServiceUnavailable, code: "stt_not_configured", userMessage: "Voice transcription isn't configured.", detail: "No speech-to-text credentials are configured in Administration > Credentials.");
+                    return ApiError(StatusCodes.Status503ServiceUnavailable, code: "stt_not_configured", userMessage: "Voice transcription isn't configured.", detail: "Voice dictation is off, or its OpenAI connection has no key: turn it on in Administration > Voice dictation.");
                 }
 
                 httpContext.Features.Get<IHttpMaxRequestBodySizeFeature>()!.MaxRequestBodySize = MaxUploadBytes;
@@ -81,9 +82,76 @@ public static class VoiceEndpoints
         )
             .WithSummary("Transcribe a recorded audio clip to text");
 
+        // Chosen in the administration: on or off, and the OpenAI connection that transcribes. Turning it on with none named takes the
+        // first one that holds a key.
+        v1.MapGet("/settings/voice", async (AppSettingsService settingsService, CredentialsService credentials, CancellationToken ct) =>
+                Results.Ok(await ChoiceAsync((await settingsService.GetAsync(ct).ConfigureAwait(false)).SpeechToText, credentials, ct).ConfigureAwait(false)))
+            .WithSummary("Read whether voice dictation is on, and its connection");
+
+        v1.MapPut(
+            "/settings/voice",
+            async (VoiceSettingsRequest request, AppSettingsService settingsService, CredentialsService credentials, CancellationToken ct) =>
+            {
+                var usable = await UsableAsync(credentials, ct).ConfigureAwait(false);
+                var settings = await settingsService.GetAsync(ct).ConfigureAwait(false);
+                var named = string.IsNullOrWhiteSpace(request.CredentialsId) ? null : request.CredentialsId.Trim();
+                var chosen = named ?? Chosen(settings.SpeechToText);
+                if (request.Enabled)
+                {
+                    // None named: the one already chosen while it can still transcribe, otherwise the first.
+                    if (named is null && !usable.Any(c => string.Equals(c.Id, chosen, StringComparison.OrdinalIgnoreCase)))
+                        chosen = usable.FirstOrDefault()?.Id;
+                    if (chosen is null || !usable.Any(c => string.Equals(c.Id, chosen, StringComparison.OrdinalIgnoreCase)))
+                        return ApiError(StatusCodes.Status400BadRequest, "voice_connection_unusable", "Voice dictation needs an OpenAI connection that holds a key: add one in Credentials, then choose it here.", $"Credentials '{chosen}' are not an OpenAI connection with a key.");
+                }
+
+                settings.SpeechToText.Enabled = request.Enabled;
+                if (chosen is not null)
+                    settings.SpeechToText.CredentialsId = chosen;
+                await settingsService.SaveAsync(settings, ct).ConfigureAwait(false);
+                return Results.Ok(await ChoiceAsync(settings.SpeechToText, credentials, ct).ConfigureAwait(false));
+            }
+        )
+            .WithSummary("Turn voice dictation on or off, and choose its connection");
+
         return routes;
     }
 
-    private static bool IsConfigured(SpeechToTextSettings settings) =>
-        settings.Enabled && !string.IsNullOrWhiteSpace(settings.CredentialsId) && settings.CredentialsId != "invalid_credential_id";
+    // The value an unset setting carries.
+    private const string Unset = "invalid_credential_id";
+
+    private static string? Chosen(SpeechToTextSettings settings) =>
+        string.IsNullOrWhiteSpace(settings.CredentialsId) || string.Equals(settings.CredentialsId, Unset, StringComparison.OrdinalIgnoreCase) ? null : settings.CredentialsId;
+
+    // Whisper is OpenAI's: only an OpenAI connection with a key can transcribe, the one of the models or the one of the images (an
+    // installation that set dictation before this choice existed often named the latter).
+    private static readonly string[] OpenAiTemplates = ["openai", "openai_image"];
+
+    private static async Task<IReadOnlyList<VoiceConnection>> UsableAsync(CredentialsService credentials, CancellationToken ct) =>
+        [.. (await credentials.GetAllAsync(ct).ConfigureAwait(false))
+            .Where(c => OpenAiTemplates.Contains(c.TemplateId, StringComparer.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(c.GetField("api_key")))
+            .Select(c => new VoiceConnection(c.Id, c.Name, c.TemplateId.ToLowerInvariant()))];
+
+    private static async Task<VoiceChoice> ChoiceAsync(SpeechToTextSettings settings, CredentialsService credentials, CancellationToken ct)
+    {
+        var usable = await UsableAsync(credentials, ct).ConfigureAwait(false);
+        var chosen = Chosen(settings);
+        var inUse = chosen is null ? null : usable.FirstOrDefault(c => string.Equals(c.Id, chosen, StringComparison.OrdinalIgnoreCase));
+        return new VoiceChoice(settings.Enabled && inUse is not null, chosen, settings.Enabled && chosen is not null && inUse is null, usable);
+    }
+
+    private static async Task<bool> IsConfiguredAsync(SpeechToTextSettings settings, CredentialsService credentials, CancellationToken ct) =>
+        (await ChoiceAsync(settings, credentials, ct).ConfigureAwait(false)).Enabled;
 }
+
+/// <summary>Voice dictation on or off, and the connection that transcribes (empty: the one already chosen, or the first).</summary>
+public sealed record VoiceSettingsRequest(bool Enabled, string? CredentialsId = null);
+
+/// <summary>An OpenAI connection that holds a key: one that can transcribe.</summary>
+public sealed record VoiceConnection(string Id, string Name, string Provider);
+
+/// <summary>
+/// Whether the mic is offered (on, with a connection that can transcribe), the connection chosen, whether it was turned on but its
+/// connection is gone or has no key any more, and the connections that can be chosen.
+/// </summary>
+public sealed record VoiceChoice(bool Enabled, string? CredentialsId, bool ChosenUnusable, IReadOnlyList<VoiceConnection> Choices);

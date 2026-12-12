@@ -35,9 +35,9 @@
 
 ---
 
-## A chatbot answers. A team gets the work done.
+## An AI assistant helps you. An AI team works for everyone.
 
-| With a chatbot, you do the managing | With a team, the work arrives finished |
+| With an AI assistant, you do the managing | With a team, the work arrives finished |
 |---|---|
 | You ask, check, correct and ask again | Each specialist has a role and the tools for it |
 | One generalist for every job | One checks the other's work |
@@ -213,15 +213,16 @@ from an AI model provider.
 
 **[Full install guide →](https://www.agentivity.io/community?utm_source=github&utm_medium=readme&utm_campaign=repo)**
 
-Not technical? Hosted plans are on the way, with nothing to install:
-**[join the waitlist](https://www.agentivity.io/?utm_source=github&utm_medium=readme&utm_campaign=repo#cta)**.
+Rather install nothing? The hosted plans run it for you:
+**[start a 14-day free trial](https://www.agentivity.io/start?utm_source=github&utm_medium=readme&utm_campaign=repo)**,
+no card needed.
 
 | Edition | For |
 |---|---|
 | **Community** | Anyone comfortable with a server. Free forever. |
-| **Personal** | One person: an independent, a shop owner, a freelancer. Hosted. *Coming soon.* |
-| **Pro** | A professional who relies on it every day. Hosted. *Coming soon.* |
-| **Business** | A team or a department, with shared workspaces. *Coming soon.* |
+| **Personal** | One person: an independent, a shop owner, a freelancer. Hosted, 14-day free trial. |
+| **Pro** | A professional who relies on it every day. Hosted, 14-day free trial. |
+| **Business** | A team or a department, with shared workspaces. Hosted, 14-day free trial. |
 | **Enterprise** | An organisation with several teams and departments. On request. |
 
 See the [editions and what you actually pay](https://www.agentivity.io/pricing?utm_source=github&utm_medium=readme&utm_campaign=repo).
@@ -229,6 +230,10 @@ You connect the AI model of your choice (OpenAI, Anthropic, Gemini, DeepSeek, xA
 directly. *These names are trademarks of their owners. No affiliation or endorsement.*
 
 > **Good to know.** There is no login yet. Keep Agentivity on a network you trust, never directly on the internet.
+> Because of that, it answers only the pages it serves itself and the names `localhost`, `127.0.0.1` and `[::1]`.
+> If an app of yours on another address (a VibeApp on its own domain, a sample on another port) calls it, list that
+> address: `-e Cors__AllowedOrigins__0=https://app.example.com`. To reach it by another name (from another machine,
+> through a tunnel), list the name: `-e Cors__AllowedHosts__0=agentivity.lan`.
 
 ## For developers
 
@@ -241,6 +246,19 @@ use. Build from source, the API reference and the guides are in the
 
 The Studio, the AI teams and the ready-made examples are part of the Docker image, not of this repository. See
 [LICENSING.md](LICENSING.md).
+
+### Use it from an AI assistant (MCP)
+
+Agentivity is an MCP server: an AI assistant (Claude Code, Cursor…) sees each of your agents, teams and workflows as a
+tool, runs it and gets the answer back.
+
+- **Endpoint:** `/mcp` on your workspace, streamable HTTP.
+- **Key:** in the Studio, **Your API keys** > **New key** > **AI assistant (MCP)**, sent as `Authorization: Bearer <key>`.
+  It opens the MCP server only. The Community edition has no sign-in, so no key.
+- **Tools:** one per agent, team or workflow, with a text `input`. Above 50, two tools: `find` and `run`.
+- **Claude Code:**
+  `claude mcp add --transport http agentivity https://<your-workspace>/mcp --header "Authorization: Bearer <key>"`
+- **Limits:** a run that waits for a person returns that it waits (answer it in the Studio); no OAuth sign-in yet, so clients that require it cannot connect.
 
 ## Community
 

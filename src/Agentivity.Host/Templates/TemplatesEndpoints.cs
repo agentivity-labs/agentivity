@@ -12,7 +12,8 @@ using static Agentivity.Infrastructure.Http.ApiEndpointHelpers;
 namespace Agentivity.Host.Templates;
 
 /// <summary>
-/// Templates: a use case in one file (the main team or workflow, everything it calls, and what the marketplace shows).
+/// Templates: a use case in one file (the main team or workflow, or several Solutions that work together, everything they call,
+/// and what the marketplace shows).
 /// Route: <c>POST /api/v1/templates/export</c> (add <c>?preview=true</c> to only read what it would contain). The format is
 /// described in <c>delivery/features/templates/template-format.md</c>.
 /// </summary>
@@ -30,7 +31,17 @@ public static class TemplatesEndpoints
             "/templates/export",
             async (ExportTemplateRequest request, bool? preview, TemplateExporter exporter, TemplateCoverGenerator covers, CancellationToken ct) =>
             {
-                if (request.Root is null || !Enum.TryParse<LibraryEntityKind>(request.Root.Kind, ignoreCase: true, out var kind) || string.IsNullOrWhiteSpace(request.Root.Id))
+                // One root, or several Solutions that work together (roots), the first of them being the root.
+                var named = request.Roots is { Count: > 0 } several ? several : request.Root is null ? [] : [request.Root];
+                var roots = new List<TemplateRoot>();
+                foreach (var given in named)
+                {
+                    if (given is null || !Enum.TryParse<LibraryEntityKind>(given.Kind, ignoreCase: true, out var givenKind) || string.IsNullOrWhiteSpace(given.Id))
+                        return ApiValidationError(code: "invalid_root", userMessage: "Say which team, workflow or agent is the heart of the Template.", detail: "'root' must be { kind: agent|team|workflow, id }, and each of 'roots' too.");
+                    roots.Add(new TemplateRoot(givenKind, given.Id.Trim()));
+                }
+
+                if (roots.Count == 0)
                 {
                     return ApiValidationError(code: "invalid_root", userMessage: "Say which team, workflow or agent is the heart of the Template.", detail: "'root' must be { kind: agent|team|workflow, id }.");
                 }
@@ -38,7 +49,7 @@ public static class TemplatesEndpoints
                 TemplateExportResult result;
                 try
                 {
-                    result = await exporter.ExportAsync(ToExportRequest(request, kind), preview ?? false, ct);
+                    result = await exporter.ExportAsync(ToExportRequest(request, roots), preview ?? false, ct);
                 }
                 catch (TemplateExportException ex)
                 {
@@ -64,7 +75,7 @@ public static class TemplatesEndpoints
                 return Results.File(Encoding.UTF8.GetBytes(result.File.ToJsonString()), MediaType, $"{id}.template.json");
             }
         )
-            .WithSummary("Export an agent, team or workflow as a Template");
+            .WithSummary("Export an agent, team or workflow, or several Solutions that work together, as a Template");
 
         // Draws a cover picture in the house style of the Templates, from what the author wrote. Returns the picture as a data URI,
         // ready to be sent back as the cover of the export. 409 no_image_provider when no image model is connected.
@@ -96,7 +107,7 @@ public static class TemplatesEndpoints
         // space: the space everything is made in, where the instance has spaces (by default, the space worked in); one builds there.
         v1.MapPost(
             "/templates/import",
-            async (JsonObject? template, bool? dryRun, string? modelConnection, bool? includeRows, [FromQuery] string[]? folder, string? space, TemplateImporter importer, CancellationToken ct) =>
+            async (JsonObject? template, bool? dryRun, string? modelConnection, bool? includeRows, [FromQuery] string[]? folder, string? space, TemplateImporter importer, HttpContext context, CancellationToken ct) =>
             {
                 if (template is null)
                 {
@@ -113,7 +124,7 @@ public static class TemplatesEndpoints
                 try
                 {
                     using var workingThere = SpaceScope.WorkIn(into);
-                    result = await importer.ImportAsync(template, new TemplateImportOptions(dryRun ?? true, modelConnection, includeRows ?? true, folder), ct);
+                    result = await importer.ImportAsync(template, new TemplateImportOptions(dryRun ?? true, modelConnection, includeRows ?? true, folder, Agentivity.Infrastructure.Identity.Caller.From(context.User) ?? Agentivity.Infrastructure.Identity.Caller.LocalOwner), ct);
                 }
                 catch (TemplateImportException ex)
                 {
@@ -135,6 +146,14 @@ public static class TemplatesEndpoints
                     );
                 }
 
+                // A Template imported: a step of the journey (which one of the catalog, and what it brings; never its content).
+                if (!result.DryRun)
+                    Agentivity.Infrastructure.Experience.Journey.Note(Agentivity.Infrastructure.Experience.JourneyNames.TemplateImported, new Dictionary<string, object?>
+                    {
+                        ["template"] = result.TemplateId.ToLowerInvariant(),
+                        ["kind"] = result.Root?.Kind.ToString().ToLowerInvariant(),
+                        ["items"] = result.Items.Count,
+                    }, Agentivity.Infrastructure.Identity.Caller.From(context.User)?.Id);
                 return Results.Ok(ToImportDto(result));
             }
         )
@@ -149,6 +168,8 @@ public static class TemplatesEndpoints
             dryRun = result.DryRun,
             template = new { id = result.TemplateId, name = result.Name, version = result.Version },
             root = result.Root is null ? null : new { kind = result.Root.Kind.ToString().ToLowerInvariant(), id = result.Root.Id },
+            // Every Solution it brings: several when they work together on shared data.
+            roots = result.Roots.Select(r => new { kind = r.Kind.ToString().ToLowerInvariant(), id = r.Id }),
             items = result.Items.Select(i => new { kind = i.Kind, oldId = i.OldId, newId = i.NewId, name = i.Name, status = i.Status }),
             model = new
             {
@@ -165,9 +186,9 @@ public static class TemplatesEndpoints
             warnings = result.Warnings,
         };
 
-    private static TemplateExportRequest ToExportRequest(ExportTemplateRequest request, LibraryEntityKind kind) =>
+    private static TemplateExportRequest ToExportRequest(ExportTemplateRequest request, IReadOnlyList<TemplateRoot> roots) =>
         new(
-            new TemplateRoot(kind, request.Root!.Id.Trim()),
+            roots[0],
             request.Id,
             request.Version,
             request.Name,
@@ -178,14 +199,16 @@ public static class TemplatesEndpoints
             request.Cover is null ? null : new TemplateCoverInput(request.Cover.DataUri, request.Cover.Alt),
             request.Author is null ? null : new TemplateAuthor(request.Author.Name ?? string.Empty, request.Author.Url, request.Author.Id),
             request.License,
-            request.IncludeRows ?? true
+            request.IncludeRows ?? true,
+            request.IncludeSchedules ?? true,
+            roots
         );
 
     private static object ToPreviewDto(TemplateExportResult result, bool canGenerateCover, IReadOnlyList<TemplateCoverConnection> coverConnections) =>
         new
         {
             suggestion = new { id = result.Suggestion.Id, name = result.Suggestion.Name, description = result.Suggestion.Description, tags = result.Suggestion.Tags },
-            counts = new { agents = result.Counts.Agents, teams = result.Counts.Teams, workflows = result.Counts.Workflows, dataTables = result.Counts.DataTables, knowledgeBases = result.Counts.KnowledgeBases },
+            counts = new { solutions = result.Counts.Solutions, agents = result.Counts.Agents, teams = result.Counts.Teams, workflows = result.Counts.Workflows, dataTables = result.Counts.DataTables, knowledgeBases = result.Counts.KnowledgeBases, schedules = result.Counts.Schedules },
             // What travels without the author's own settings (a path on the server, a connection string), to fill in after the import.
             toConfigure = result.ToConfigure.Select(c => new { kind = c.Kind, id = c.Id, name = c.Name, settings = c.Settings }),
             contents = result.Contents.Select(c => new { kind = c.Kind, id = c.Id, name = c.Name, role = c.Role, depth = c.Depth }),
@@ -194,6 +217,8 @@ public static class TemplatesEndpoints
             problems = result.Problems.Select(p => new { field = p.Field, code = p.Code, message = p.Message }),
             sizeBytes = result.SizeBytes,
             valid = result.IsValid,
+            // When what it holds last changed here: an author compares it with the version they published.
+            lastChangedAt = result.LastChangedAt,
             canGenerateCover,
             // The connections a cover can be drawn with (those that lead to OpenAI), to choose from.
             coverConnections = coverConnections.Select(c => new { id = c.Id, name = c.Name }),
@@ -220,5 +245,7 @@ internal sealed record ExportTemplateRequest(
     ExportTemplateCover? Cover,
     ExportTemplateAuthor? Author,
     string? License,
-    bool? IncludeRows
+    bool? IncludeRows,
+    bool? IncludeSchedules = null,
+    List<ExportTemplateRoot?>? Roots = null
 );

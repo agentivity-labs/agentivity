@@ -131,6 +131,15 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
     }
 
     /// <inheritdoc/>
+    public ValueTask SuspendAsync(GraphId graphId)
+    {
+        // Already ended (completed, failed, suspended, cancelled): nothing to suspend.
+        if (_executions.TryGetValue(graphId.ToString(), out var execution))
+            execution.RequestSuspend();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc/>
     public ValueTask CancelAsync(GraphId graphId)
     {
         var execution = RequireExecution(graphId);
@@ -241,6 +250,7 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
         {
             execution.RuntimeLock.Release();
         }
+        execution.NoteChange();
     }
 
     /// <inheritdoc/>
@@ -257,6 +267,9 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
     // Scheduling loop
     // ──────────────────────────────────────────────────────────────────────────────
 
+    // How long the scheduling loop waits for a change it was not told of (every change it waits for is told).
+    private static readonly TimeSpan ChangeWaitAtMost = TimeSpan.FromSeconds(1);
+
     private async Task RunSchedulingLoopAsync(GraphExecution execution)
     {
         var ct = execution.CancellationToken;
@@ -266,8 +279,45 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
         {
             while (!ct.IsCancellationRequested)
             {
+                // Asked to suspend: no new task; once none is in progress, the graph ends, suspended, its restore point saved.
+                if (execution.SuspendRequested)
+                {
+                    GraphStatusSummary current;
+                    await syncLock.WaitAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        current = execution.Runtime.BuildStatusSummary();
+                    }
+                    finally
+                    {
+                        syncLock.Release();
+                    }
+
+                    if (current.IsTerminal || current.TotalCount == 0)
+                    {
+                        await FinaliseExecutionAsync(execution, current, syncLock).ConfigureAwait(false);
+                        return;
+                    }
+                    if (current.ActiveCount == 0)
+                    {
+                        await FinaliseSuspendedOnRequestAsync(execution, syncLock).ConfigureAwait(false);
+                        return;
+                    }
+
+                    // Tasks still in progress go to their end first.
+                    await execution.WaitForChangeAsync(ChangeWaitAtMost, ct).ConfigureAwait(false);
+                    continue;
+                }
+
                 // Acquire the per-execution pause gate — blocks while graph is paused.
                 await execution.AcquirePauseGateAsync(ct).ConfigureAwait(false);
+
+                // A suspension asked while it waited on the gate: looked at again, before anything starts.
+                if (execution.SuspendRequested)
+                {
+                    execution.ReleasePauseGate();
+                    continue;
+                }
 
                 GraphActivation? activation;
                 await syncLock.WaitAsync(ct).ConfigureAwait(false);
@@ -304,7 +354,7 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
                     }
 
                     // Active tasks are still running — wait for one to complete.
-                    await Task.Yield();
+                    await execution.WaitForChangeAsync(ChangeWaitAtMost, ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -381,7 +431,10 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
             // CompleteTask and AddTasks (from OnTaskCompletedAsync) must be in the same
             // critical section so the scheduling loop never observes a spuriously terminal
             // state between the two operations.
-            GraphCompletion completion;
+            GraphCompletion completion = default!;
+            // A signal (a wait) can also come from the orchestrator itself, while it goes on from a task: a loop it runs whose body
+            // waits for a person. It ends the execution exactly as a signal from a task does, once the lock is released.
+            Exception? signal = null;
             await syncLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
@@ -413,7 +466,15 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
                 if (execution.Orchestrator is { } orch && execution.Session is { } sess)
                 {
                     sess.Snapshot = completion.Snapshot;
-                    var nextTasks = await orch.OnTaskCompletedAsync(task.Id, result.Status, result.Status == GraphTaskStatus.Completed ? result.Output : null, result.Status == GraphTaskStatus.Failed ? result.Error : null, sess, ct).ConfigureAwait(false);
+                    IReadOnlyList<GraphTask>? nextTasks = null;
+                    try
+                    {
+                        nextTasks = await orch.OnTaskCompletedAsync(task.Id, result.Status, result.Status == GraphTaskStatus.Completed ? result.Output : null, result.Status == GraphTaskStatus.Failed ? result.Error : null, sess, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IGraphSignalException)
+                    {
+                        signal = ex;
+                    }
 
                     if (nextTasks?.Count > 0)
                     {
@@ -421,10 +482,29 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
                         sess.Snapshot = execution.Runtime.BuildSnapshot();
                     }
                 }
+
+                // Still under the lock: released first, the scheduling loop found nothing left to run and closed the execution as
+                // done before the wait was said (seen on agl: an execution "completed" with a step waiting for a person).
+                if (signal is not null)
+                {
+                    if (execution.Profile.Persistence != GraphPersistenceMode.None)
+                    {
+                        var restorePoint = execution.Runtime.BuildRestorePoint();
+                        await execution.Profile.EffectiveStore.SaveAsync(execution.GraphId, restorePoint, CancellationToken.None).ConfigureAwait(false);
+                    }
+
+                    execution.SetException(signal);
+                }
             }
             finally
             {
                 syncLock.Release();
+            }
+
+            if (signal is not null)
+            {
+                CleanupExecution(execution);
+                return;
             }
 
             // Persist if required (outside lock).
@@ -439,6 +519,7 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
         finally
         {
             _globalSlots.Release();
+            execution.NoteChange();
         }
     }
 
@@ -524,6 +605,33 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
         CleanupExecution(execution);
     }
 
+    // The graph was asked to suspend and nothing is in progress any more: it ends, suspended on request, its restore point saved
+    // so that it goes on from there when submitted again (the tasks not started stay to be done).
+    private async Task FinaliseSuspendedOnRequestAsync(GraphExecution execution, SemaphoreSlim syncLock)
+    {
+        GraphSnapshot finalSnapshot;
+        GraphRestorePoint? restorePoint = null;
+        await syncLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            finalSnapshot = execution.Runtime.BuildSnapshot();
+            if (execution.Profile.Persistence != GraphPersistenceMode.None)
+                restorePoint = execution.Runtime.BuildRestorePoint();
+        }
+        finally
+        {
+            syncLock.Release();
+        }
+
+        if (restorePoint is not null)
+            await execution.Profile.EffectiveStore.SaveAsync(execution.GraphId, restorePoint, CancellationToken.None).ConfigureAwait(false);
+
+        var outputs = finalSnapshot.Tasks.Where(t => t.State.Artifact is not null || t.State.Output is not null).ToDictionary(t => t.Id, t => (object?)(t.State.Artifact ?? t.State.Output), StringComparer.Ordinal);
+        execution.Profile.Journal?.Append(new GraphFinishedItem(DateTimeOffset.UtcNow, execution.GraphId.ToString(), GraphTaskStatus.Suspended));
+        execution.SetResult(new GraphExecutionResult(execution.GraphId, finalSnapshot, GraphTaskStatus.Suspended, DateTimeOffset.UtcNow, outputs, GraphExecutionResult.SuspendedOnRequest));
+        CleanupExecution(execution);
+    }
+
     private void CleanupExecution(GraphExecution execution)
     {
         _executions.TryRemove(execution.GraphId.ToString(), out _);
@@ -540,6 +648,7 @@ public sealed class GraphHost : IGraphHost, IAsyncDisposable
     {
         var execution = RequireExecution(graphId);
         execution.Runtime.RestoreFrom(restorePoint, ignoreUnknownTasks: true);
+        execution.NoteChange();
     }
 
     // ──────────────────────────────────────────────────────────────────────────────

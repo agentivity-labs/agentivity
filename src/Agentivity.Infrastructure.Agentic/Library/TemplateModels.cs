@@ -10,6 +10,10 @@ public sealed record TemplateAuthor(string Name, string? Url = null, string? Id 
 public sealed record TemplateCoverInput(string? DataUri, string? Alt = null);
 
 /// <summary>What the author says about the Template. Everything but the root may be left out: the export proposes values taken from the root.</summary>
+/// <param name="Roots">
+/// Every Solution of the Template, when it holds several that work together (a Service Desk's front desk and its resolution team):
+/// what they share is carried once, and each one is a Solution after the import. <paramref name="Root"/> is then the first of them.
+/// </param>
 public sealed record TemplateExportRequest(
     TemplateRoot Root,
     string? Id = null,
@@ -22,8 +26,14 @@ public sealed record TemplateExportRequest(
     TemplateCoverInput? Cover = null,
     TemplateAuthor? Author = null,
     string? License = null,
-    bool IncludeRows = true
-);
+    bool IncludeRows = true,
+    bool IncludeSchedules = true,
+    IReadOnlyList<TemplateRoot>? Roots = null
+)
+{
+    /// <summary>The Solutions of the Template, the first one being its root, each once.</summary>
+    public IReadOnlyList<TemplateRoot> AllRoots => [.. (Roots is { Count: > 0 } many ? many : [Root]).DistinctBy(r => (r.Kind, r.Id))];
+}
 
 /// <summary>What the Template is made of: one line per entity (<paramref name="Depth"/> 0 is the root).</summary>
 public sealed record TemplateContentItem(string Kind, string Id, string Name, string? Role, int Depth);
@@ -37,7 +47,8 @@ public sealed record TemplateProblem(string Field, string Code, string Message);
 /// <summary>Values the creation dialog starts from: the root's own text and tags. All of it can be changed by the author.</summary>
 public sealed record TemplateSuggestion(string Id, string Name, string Description, IReadOnlyList<string> Tags);
 
-public sealed record TemplateCounts(int Agents, int Teams, int Workflows, int DataTables, int KnowledgeBases = 0);
+/// <param name="Solutions">How many Solutions it holds: one, or several that work together.</param>
+public sealed record TemplateCounts(int Agents, int Teams, int Workflows, int DataTables, int KnowledgeBases = 0, int Schedules = 0, int Solutions = 1);
 
 /// <summary>
 /// Something the Template carries without what belongs to the author's own installation (a path on the server, a connection
@@ -59,6 +70,9 @@ public sealed record TemplateExportResult(
 )
 {
     public bool IsValid => Problems.Count == 0;
+
+    /// <summary>When what it holds (its agents, teams, workflows) last changed in the workspace: newer than a version published, it has changes to publish.</summary>
+    public DateTimeOffset? LastChangedAt { get; init; }
 
     /// <summary>What travels without the author's own settings, to be filled in after the import.</summary>
     public IReadOnlyList<TemplateToConfigure> ToConfigure { get; init; } = ToConfigure ?? [];

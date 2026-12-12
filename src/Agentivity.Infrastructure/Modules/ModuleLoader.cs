@@ -19,7 +19,8 @@ public sealed class ModuleLoader : IModuleLoader
         var options = configuration.GetSection("Modules").Get<ModuleRegistrationOptions>() ?? new ModuleRegistrationOptions();
         var modulesRootPath = ResolveModulesRootPath(options.StoragePath);
 
-        foreach (var registration in options.Registrations.Where(static registration => registration.Enabled))
+        // A module may depend on a setting: an image may carry two workspace modules, and load one.
+        foreach (var registration in options.Registrations.Where(registration => registration.AppliesTo(configuration)))
         {
             if (string.IsNullOrWhiteSpace(registration.Type))
             {

@@ -31,6 +31,16 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
     // ── Execution tracking ────────────────────────────────────────────────────
     private readonly Dictionary<string, int> _remainingPredecessors;
     private readonly Dictionary<string, WorkflowNodeTask> _submittedTasks = new(StringComparer.OrdinalIgnoreCase);
+    // The steps started and not yet done, and the links that close a loop (see WorkflowLoops).
+    private readonly HashSet<string> _inFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<WorkflowConnection> _backLinks;
+
+    // The loops running right now, innermost last: a body that leads back to one of them closes the round instead of starting it again.
+    private readonly List<string> _loopsRunning = [];
+
+    // The step of a loop body that waits (a person's answer, or something it called that waits), set by the step and read by the
+    // loop that runs it: the loop keeps it as where to take the item up again.
+    private string? _waitingInBody;
 
     // ── Run metadata ──────────────────────────────────────────────────────────
     private readonly Guid _runId;
@@ -116,6 +126,7 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         _emitNodeCompletedAsync = emitNodeCompletedAsync;
         _initialNodeIds = initialNodeIds;
         _resourceMonitor = resourceMonitor ?? NullSystemResourceMonitor.Instance;
+        _backLinks = WorkflowLoops.BackLinksOf(definition);
     }
 
     // ── Sync bridging helpers over the async IRepository surface ────────────
@@ -183,15 +194,19 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             return null;
         }
 
+        // What the task ran: the step, whichever round of a loop it was.
+        var nodeId = nodeTask.NodeId;
+        _inFlight.Remove(nodeId);
+
         var state = _context.State;
 
         // ── Failed ────────────────────────────────────────────────────────────
         if (status == GraphTaskStatus.Failed)
         {
-            var errMsg = error ?? $"Node '{taskId}' failed.";
+            var errMsg = error ?? $"Node '{nodeId}' failed.";
             UpsertStep(
                 _runIdStr,
-                taskId,
+                nodeId,
                 step =>
                 {
                     step.Status = RunStatus.Failed;
@@ -199,7 +214,7 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
                 }
             );
             AppendError(_runIdStr, errMsg);
-            await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, taskId, WorkflowNodeRunState.Failed.ToString()), false).ConfigureAwait(false);
+            await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, nodeId, WorkflowNodeRunState.Failed.ToString()), false).ConfigureAwait(false);
             await _notifyAsync(_runId, WorkflowRunStreamNotifications.RunUpdated(_runId, reason: "failed", state: WorkflowRunState.Failed.ToString()), true).ConfigureAwait(false);
             return null;
         }
@@ -210,16 +225,16 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             var controlResult = nodeTask.ControlFlowResult;
 
             // Find the node definition
-            var nodeDef = _definition.FindNode(taskId);
+            var nodeDef = _definition.FindNode(nodeId);
             if (nodeDef is null)
             {
-                _logger.LogError("Control flow node '{NodeId}' not found in definition", taskId);
+                _logger.LogError("Control flow node '{NodeId}' not found in definition", nodeId);
                 return null;
             }
 
             if (_nodes.GetPrototype(nodeDef.NodeType) is not IControlFlowNode)
             {
-                _logger.LogError("Node '{NodeId}' is not a control flow node", taskId);
+                _logger.LogError("Node '{NodeId}' is not a control flow node", nodeId);
                 return null;
             }
 
@@ -228,7 +243,7 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             {
                 foreach (var pair in controlResult.Outputs)
                 {
-                    state[$"{taskId}.{pair.Key}"] = pair.Value;
+                    state[$"{nodeId}.{pair.Key}"] = pair.Value;
                 }
             }
 
@@ -236,7 +251,17 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             switch (controlResult.Type)
             {
                 case ControlFlowType.Loop:
-                    cfOpResult = await ExecuteLoopAsync(taskId, controlResult, ct).ConfigureAwait(false);
+                    try
+                    {
+                        cfOpResult = await ExecuteLoopAsync(nodeId, controlResult, ct).ConfigureAwait(false);
+                    }
+                    catch (Agentivity.Infrastructure.Workflows.Interactions.WorkflowWaitException waiting)
+                    {
+                        // The run waits at the loop: taken up again, the loop goes on from the item and the step that waited.
+                        _context.RecordHilSuspension(nodeId, waiting);
+                        throw;
+                    }
+
                     break;
 
                 case ControlFlowType.LoopComplete:
@@ -247,7 +272,7 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
                     break;
 
                 case ControlFlowType.Skip:
-                    _logger.LogDebug("Skipping downstream nodes for {NodeId}", taskId);
+                    _logger.LogDebug("Skipping downstream nodes for {NodeId}", nodeId);
                     var skipOutputs = new Dictionary<string, object?>(controlResult.Outputs ?? new Dictionary<string, object?>(), StringComparer.OrdinalIgnoreCase);
                     cfOpResult = OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(_definition, skipOutputs, _context.ExecutedNodes));
                     break;
@@ -262,7 +287,7 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
                 var cfErr = cfOpResult.Error ?? "Control flow failed";
                 UpsertStep(
                     _runIdStr,
-                    taskId,
+                    nodeId,
                     step =>
                     {
                         step.Status = RunStatus.Failed;
@@ -271,13 +296,13 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
                 );
                 AppendError(_runIdStr, cfErr);
                 Failure ??= cfErr;
-                await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, taskId, WorkflowNodeRunState.Failed.ToString()), false).ConfigureAwait(false);
+                await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, nodeId, WorkflowNodeRunState.Failed.ToString()), false).ConfigureAwait(false);
                 await _notifyAsync(_runId, WorkflowRunStreamNotifications.RunUpdated(_runId, reason: "failed", state: WorkflowRunState.Failed.ToString()), true).ConfigureAwait(false);
                 return null;
             }
 
-            _context.ExecutedNodes.Add(taskId);
-            _context.VisitedNodes.Add(taskId);
+            _context.ExecutedNodes.Add(nodeId);
+            _context.VisitedNodes.Add(nodeId);
 
             var controlOutputs = cfOpResult.Value?.State ?? new Dictionary<string, object?>();
 
@@ -285,25 +310,25 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             {
                 if (!pair.Key.StartsWith("__"))
                 {
-                    state[$"{taskId}.{pair.Key}"] = pair.Value;
+                    state[$"{nodeId}.{pair.Key}"] = pair.Value;
                 }
             }
 
             var controlOutputsTyped = new Dictionary<string, object?>(controlOutputs, StringComparer.OrdinalIgnoreCase);
             UpsertStep(
                 _runIdStr,
-                taskId,
+                nodeId,
                 step =>
                 {
                     step.Status = RunStatus.Completed;
                     step.Outputs = controlOutputsTyped;
                 }
             );
-            await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, taskId, WorkflowNodeRunState.Completed.ToString()), false).ConfigureAwait(false);
-            await _emitNodeCompletedAsync(_runId, _workflowId, taskId, nodeDef.NodeType, state, ct).ConfigureAwait(false);
+            await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, nodeId, WorkflowNodeRunState.Completed.ToString()), false).ConfigureAwait(false);
+            await _emitNodeCompletedAsync(_runId, _workflowId, nodeId, nodeDef.NodeType, state, ct).ConfigureAwait(false);
 
             // Enqueue successors via exit_port
-            var nextTasks = await EnqueueNextNodesForControlFlowAsync(taskId, controlOutputsTyped, ct).ConfigureAwait(false);
+            var nextTasks = await EnqueueNextNodesForControlFlowAsync(nodeId, controlOutputsTyped, ct).ConfigureAwait(false);
             return nextTasks.Count > 0 ? nextTasks : Array.Empty<GraphTask>();
         }
 
@@ -311,11 +336,11 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         var handlerResult = nodeTask.HandlerResult;
         if (handlerResult is null)
         {
-            _logger.LogWarning("Node '{NodeId}' completed but returned no result", taskId);
-            var noResultErr = $"Node '{taskId}' returned no result.";
+            _logger.LogWarning("Node '{NodeId}' completed but returned no result", nodeId);
+            var noResultErr = $"Node '{nodeId}' returned no result.";
             UpsertStep(
                 _runIdStr,
-                taskId,
+                nodeId,
                 step =>
                 {
                     step.Status = RunStatus.Failed;
@@ -332,11 +357,11 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         foreach (var pair in handlerResult)
         {
             if (!pair.Key.StartsWith("__", StringComparison.Ordinal))
-                state[$"{taskId}.{pair.Key}"] = pair.Value;
+                state[$"{nodeId}.{pair.Key}"] = pair.Value;
         }
 
-        _context.ExecutedNodes.Add(taskId);
-        _context.VisitedNodes.Add(taskId);
+        _context.ExecutedNodes.Add(nodeId);
+        _context.VisitedNodes.Add(nodeId);
 
         var exits = handlerResult.ToDictionary(kvp => kvp.Key, kvp => (object?)kvp.Value, StringComparer.OrdinalIgnoreCase);
         var outputs = exits.Where(kvp => !kvp.Key.StartsWith("__", StringComparison.Ordinal)).ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
@@ -345,7 +370,7 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
 
         UpsertStep(
             _runIdStr,
-            taskId,
+            nodeId,
             step =>
             {
                 step.Status = failed ? RunStatus.Failed : RunStatus.Completed;
@@ -353,15 +378,15 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
                 step.Outputs = outputs;
             }
         );
-        await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, taskId, (failed ? WorkflowNodeRunState.Failed : WorkflowNodeRunState.Completed).ToString()), false).ConfigureAwait(false);
+        await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, nodeId, (failed ? WorkflowNodeRunState.Failed : WorkflowNodeRunState.Completed).ToString()), false).ConfigureAwait(false);
 
         // Resolve node type for telemetry
-        var completedNodeDef = _definition.FindNode(taskId);
-        var completedNodeType = completedNodeDef?.NodeType ?? taskId;
-        await _emitNodeCompletedAsync(_runId, _workflowId, taskId, completedNodeType, state, ct).ConfigureAwait(false);
+        var completedNodeDef = _definition.FindNode(nodeId);
+        var completedNodeType = completedNodeDef?.NodeType ?? nodeId;
+        await _emitNodeCompletedAsync(_runId, _workflowId, nodeId, completedNodeType, state, ct).ConfigureAwait(false);
 
         // Find and submit ready successors, by the exits the step goes on by
-        var successorTasks = await GetReadySuccessorsAsync(taskId, exits, ct).ConfigureAwait(false);
+        var successorTasks = await GetReadySuccessorsAsync(nodeId, exits, ct).ConfigureAwait(false);
         return successorTasks.Count > 0 ? successorTasks : Array.Empty<GraphTask>();
     }
 
@@ -399,40 +424,79 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         // Emit node-started telemetry before the task is scheduled
         await _emitNodeStartedAsync(_runId, _workflowId, nodeDef.Id, nodeDef.NodeType, _context.State, ct).ConfigureAwait(false);
 
-        var nodeImpl = _nodes.Create(nodeDef.NodeType); // a new node for this execution of the step — never one that served another
-        var task = new WorkflowNodeTask(_definition, nodeDef, nodeImpl, _context.State, _runId, _runRepository, _telemetryEmitter, _logger, dependsOn: dependsOn, resourceMonitor: _resourceMonitor);
+        // A step that merges branches (First Of) is told which of its linked inputs did not come this round: in a loop, what a
+        // branch not taken this time left in an earlier round is not to be picked.
+        if (nodeKind is IPartialExecutionNode)
+            _context.State[$"__not_arrived_{nodeId}"] = InputsNotArrived(nodeId);
 
-        _submittedTasks[nodeId] = task;
+        // The graph keeps one task per id: a step a loop runs again is a new task, its id the step's with the round.
+        var round = _context.ExecutedNodes.Count(n => string.Equals(n, nodeId, StringComparison.OrdinalIgnoreCase)) + 1;
+        var taskId = round == 1 ? nodeId : $"{nodeId}#{round}";
+
+        var nodeImpl = _nodes.Create(nodeDef.NodeType); // a new node for this execution of the step — never one that served another
+        var task = new WorkflowNodeTask(_definition, nodeDef, nodeImpl, _context.State, _runId, _runRepository, _telemetryEmitter, _logger, dependsOn: dependsOn, resourceMonitor: _resourceMonitor, taskId: taskId);
+
+        _submittedTasks[taskId] = task;
+        _inFlight.Add(nodeId);
         return task;
     }
 
-    /// <summary>Creates a <see cref="WorkflowNodeTask"/> synchronously without telemetry emission. Used for loop body nodes.</summary>
-    private WorkflowNodeTask? CreateNodeTask(string nodeId, string[] dependsOn)
+    /// <summary>
+    /// A link back to <paramref name="head"/>, a step already passed: a new round. The head and every step after it run again —
+    /// each waits only for what comes before it in the round, what came from outside it having already come — and the links
+    /// from them are shown as not yet followed. Their outputs stay until each runs again, so a step of the round can read the one
+    /// before it (the changes asked, the version to revise). Null, with <see cref="Failure"/> said, when the round cannot start.
+    /// </summary>
+    private async ValueTask<GraphTask?> GoRoundAgainAsync(WorkflowConnection backLink, CancellationToken ct)
     {
-        var nodeDef = _definition.FindNode(nodeId);
-        if (nodeDef is null)
+        var head = backLink.To;
+        var round = WorkflowLoops.RoundFrom(_definition, head, _backLinks);
+
+        if (round.FirstOrDefault(_inFlight.Contains) is { } running)
+            return await CannotGoRoundAsync(head, $"The workflow went back to '{head}' while '{running}', which runs again from there, was still running: the two rounds would mix. Join the branches before going back.").ConfigureAwait(false);
+
+        var rounds = _context.ExecutedNodes.Count(n => string.Equals(n, head, StringComparison.OrdinalIgnoreCase));
+        if (rounds >= WorkflowLoops.MaxRounds)
+            return await CannotGoRoundAsync(head, $"The workflow went back to '{head}' {rounds} times, the most a loop may: it stops there rather than turn forever. Check the condition that ends the loop.").ConfigureAwait(false);
+
+        foreach (var nodeId in round)
         {
-            _logger.LogWarning("Node '{NodeId}' not found in workflow definition", nodeId);
-            return null;
+            _context.VisitedNodes.Remove(nodeId);
+            _remainingPredecessors[nodeId] = string.Equals(nodeId, head, StringComparison.OrdinalIgnoreCase)
+                ? 0
+                : _definition.Connections.Count(c => WorkflowLoops.IsFlow(c) && !_backLinks.Contains(c) && string.Equals(c.To, nodeId, StringComparison.OrdinalIgnoreCase) && round.Contains(c.From));
         }
 
-        if (_nodes.GetPrototype(nodeDef.NodeType) is not { } nodeKind)
-        {
-            _logger.LogWarning("No node registered with type '{NodeType}' for node '{NodeId}'", nodeDef.NodeType, nodeId);
-            return null;
-        }
+        // Every link into or out of the round starts again not followed — but the one just followed back, which brings this round.
+        foreach (var link in _definition.Connections.Where(c => WorkflowLoops.IsFlow(c) && c != backLink && (round.Contains(c.From) || round.Contains(c.To))))
+            UpsertTransition(_runIdStr, new RunStepTransitionSnapshot(FromStepId: link.From, ToStepId: link.To, Content: EmptyDict, Traversed: false, Timestamp: DateTimeOffset.UtcNow, FromPort: link.FromPort, ToPort: link.ToPort));
 
-        if (nodeKind is ResourceNode)
-        {
-            _context.VisitedNodes.Add(nodeId);
-            return null;
-        }
+        _logger.LogDebug("Workflow {RunId} goes round again from {NodeId} (round {Round})", _runId, head, rounds + 1);
+        return await CreateAndEmitNodeTaskAsync(head, [], ct).ConfigureAwait(false);
+    }
 
-        var nodeImpl = _nodes.Create(nodeDef.NodeType); // a new node for this execution of the step — never one that served another
-        var task = new WorkflowNodeTask(_definition, nodeDef, nodeImpl, _context.State, _runId, _runRepository, null!, _logger, dependsOn: dependsOn);
+    private List<string> InputsNotArrived(string nodeId)
+    {
+        var followed = GetRun(_runIdStr)?.Transitions.Where(t => t.Traversed && string.Equals(t.ToStepId, nodeId, StringComparison.OrdinalIgnoreCase)).Select(t => t.ToPort ?? string.Empty).ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
+        return [.. _definition.Connections.Where(c => WorkflowLoops.IsFlow(c) && string.Equals(c.To, nodeId, StringComparison.OrdinalIgnoreCase) && !followed.Contains(c.ToPort)).Select(c => c.ToPort).Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
 
-        _submittedTasks[nodeId] = task;
-        return task;
+    private async ValueTask<GraphTask?> CannotGoRoundAsync(string head, string reason)
+    {
+        UpsertStep(
+            _runIdStr,
+            head,
+            step =>
+            {
+                step.Status = RunStatus.Failed;
+                step.Error = reason;
+            }
+        );
+        AppendError(_runIdStr, reason);
+        Failure ??= reason;
+        await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, head, WorkflowNodeRunState.Failed.ToString()), false).ConfigureAwait(false);
+        await _notifyAsync(_runId, WorkflowRunStreamNotifications.RunUpdated(_runId, reason: "failed", state: WorkflowRunState.Failed.ToString()), true).ConfigureAwait(false);
+        return null;
     }
 
     /// <summary>
@@ -456,10 +520,7 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         if (nodeDef is null || _nodes.GetPrototype(nodeDef.NodeType) is not IPartialExecutionNode partialNode)
             return false;
 
-        var total = _definition.Connections.Count(c =>
-            string.Equals(c.To, nodeId, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(c.FromPort, "resource", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(c.ToPort, "resource", StringComparison.OrdinalIgnoreCase));
+        var total = _definition.Connections.Count(c => string.Equals(c.To, nodeId, StringComparison.OrdinalIgnoreCase) && WorkflowLoops.IsFlow(c) && !_backLinks.Contains(c));
         return partialNode.ShouldExecuteWithTraversedConnections(Math.Max(0, total - remainingPredecessors), total);
     }
 
@@ -479,7 +540,15 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             UpsertTransition(_runIdStr, new RunStepTransitionSnapshot(FromStepId: connection.From, ToStepId: connection.To, Content: EmptyDict, Traversed: true, Timestamp: DateTimeOffset.UtcNow, FromPort: connection.FromPort, ToPort: connection.ToPort));
             await _notifyAsync(_runId, WorkflowRunStreamNotifications.ConnectionUpdated(_runId, connection.From, connection.FromPort, connection.To, connection.ToPort), false).ConfigureAwait(false);
 
-            if (_context.VisitedNodes.Contains(next) || _submittedTasks.ContainsKey(next))
+            // A link back to a step already passed: a new round from there.
+            if (_backLinks.Contains(connection))
+            {
+                if (await GoRoundAgainAsync(connection, ct).ConfigureAwait(false) is { } again)
+                    readyTasks.Add(again);
+                continue;
+            }
+
+            if (_context.VisitedNodes.Contains(next) || _inFlight.Contains(next))
                 continue;
 
             if (_remainingPredecessors.TryGetValue(next, out var count) && count > 0)
@@ -528,7 +597,15 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             UpsertTransition(_runIdStr, new RunStepTransitionSnapshot(FromStepId: connection.From, ToStepId: connection.To, Content: EmptyDict, Traversed: true, Timestamp: DateTimeOffset.UtcNow, FromPort: connection.FromPort, ToPort: connection.ToPort));
             await _notifyAsync(_runId, WorkflowRunStreamNotifications.ConnectionUpdated(_runId, connection.From, connection.FromPort, connection.To, connection.ToPort), false).ConfigureAwait(false);
 
-            if (_context.VisitedNodes.Contains(next) || _submittedTasks.ContainsKey(next))
+            // A link back to a step already passed: a new round from there.
+            if (_backLinks.Contains(connection))
+            {
+                if (await GoRoundAgainAsync(connection, ct).ConfigureAwait(false) is { } again)
+                    readyTasks.Add(again);
+                continue;
+            }
+
+            if (_context.VisitedNodes.Contains(next) || _inFlight.Contains(next))
                 continue;
 
             if (_remainingPredecessors.TryGetValue(next, out var count) && count > 0)
@@ -564,23 +641,55 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             _logger.LogWarning("No nodes connected to loop port '{Port}' of {NodeId}", loopPort, loopNodeId);
         }
 
-        for (var i = 0; i < items.Count; i++)
+        // Taken up again after a wait: from the item and the step of its body that waited, the steps before it in that round done.
+        var resumeKey = LoopResumeKey(loopNodeId);
+        var (startAt, startBranch, startNode) = LoopResume.Read(state.TryGetValue(resumeKey, out var kept) ? kept : null);
+        state.Remove(resumeKey);
+        // The answer was given to the run at the loop, where it waited: it is for the step of the body that asked (a loop inside
+        // this one passes it on the same way).
+        if (startNode is not null && state.Remove($"__interaction_response_{loopNodeId}", out var answer))
+            state[$"__interaction_response_{startNode}"] = answer;
+
+        _loopsRunning.Add(loopNodeId);
+        try
         {
-            var item = items[i];
-            state[$"{statePrefix}.current_item"] = item;
-            state[$"{statePrefix}.current_index"] = i;
-            state[$"{statePrefix}.total_count"] = items.Count;
-            state[$"{statePrefix}.is_first"] = (i == 0);
-            state[$"{statePrefix}.is_last"] = (i == items.Count - 1);
-
-            _logger.LogDebug("Loop {NodeId}: iteration {Index}/{Total}", loopNodeId, i + 1, items.Count);
-
-            foreach (var bodyNodeId in loopBodyNodes)
+            for (var i = startAt; i < items.Count; i++)
             {
-                var iterResult = await ExecuteLoopBodyNodeAsync(bodyNodeId, i + 1, ct).ConfigureAwait(false);
-                if (iterResult.IsFailure)
-                    return iterResult;
+                var item = items[i];
+                state[$"{statePrefix}.current_item"] = item;
+                state[$"{statePrefix}.current_index"] = i;
+                state[$"{statePrefix}.total_count"] = items.Count;
+                state[$"{statePrefix}.is_first"] = (i == 0);
+                state[$"{statePrefix}.is_last"] = (i == items.Count - 1);
+
+                _logger.LogDebug("Loop {NodeId}: iteration {Index}/{Total}", loopNodeId, i + 1, items.Count);
+
+                var resuming = i == startAt && startNode is not null;
+                for (var b = resuming ? startBranch : 0; b < loopBodyNodes.Count; b++)
+                {
+                    var from = resuming && b == startBranch ? startNode! : loopBodyNodes[b];
+                    OperationResult<WorkflowRunResult> iterResult;
+                    try
+                    {
+                        iterResult = await ExecuteLoopBodyNodeAsync(from, i + 1, ct).ConfigureAwait(false);
+                    }
+                    catch (Agentivity.Infrastructure.Workflows.Interactions.WorkflowWaitException)
+                    {
+                        // A question on this item pauses the whole execution: the loop keeps its place, and the answer takes this
+                        // item up again at the step that waited, then the next items.
+                        state[resumeKey] = LoopResume.Write(i, b, _waitingInBody ?? from);
+                        _waitingInBody = loopNodeId;
+                        throw;
+                    }
+
+                    if (iterResult.IsFailure)
+                        return iterResult;
+                }
             }
+        }
+        finally
+        {
+            _loopsRunning.Remove(loopNodeId);
         }
 
         state[$"{statePrefix}.count"] = items.Count;
@@ -618,6 +727,10 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         if (nodeKind is ResourceNode)
             return OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(_definition, new Dictionary<string, object?>(), _context.ExecutedNodes));
 
+        // An If, a Switch or a loop inside the body: it chooses where the round goes, exactly as it does in the main graph.
+        if (nodeKind is IControlFlowNode)
+            return await ExecuteLoopBodyControlFlowAsync(nodeDef, callNumber, ct).ConfigureAwait(false);
+
         var nodeImpl = _nodes.Create(nodeDef.NodeType); // a new node for this call (each iteration of the loop is a call)
 
         _logger.LogDebug("Executing loop body node {NodeId} ({Handler})", nodeDef.Id, nodeImpl.Name);
@@ -636,7 +749,8 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         await _emitNodeStartedAsync(_runId, _workflowId, nodeDef.Id, nodeDef.NodeType, state, ct).ConfigureAwait(false);
 
         var config = new NodeConfig(_definition, nodeDef, state);
-        var runExecution = GetRun(_runIdStr)?.Execution;
+        var workflowRun = GetRun(_runIdStr);
+        var runExecution = workflowRun?.Execution;
         var services = new WorkflowRunServices(
             runId: _runId,
             checkpointAsync: async ct2 =>
@@ -652,7 +766,8 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
             logger: _logger,
             executionId: runExecution?.ExecutionId,
             streamId: runExecution?.StreamId,
-            callNumber: callNumber
+            callNumber: callNumber,
+            run: workflowRun
         );
 
         try
@@ -673,9 +788,11 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
         }
         catch (Agentivity.Infrastructure.Workflows.Interactions.WorkflowWaitException)
         {
-            var msg = LoopBodyLimits.CannotWaitForAPerson(nodeDef.Id);
-            _logger.LogError("Loop body node {NodeId} tried to suspend the run", nodeDef.Id);
-            return OperationResult<WorkflowRunResult>.Failure(msg);
+            // It is run again when the execution is taken up: it finds then what it waited for.
+            _waitingInBody = nodeDef.Id;
+            UpsertStep(_runIdStr, nodeDef.Id, step => step.Status = RunStatus.WaitingForInput);
+            _logger.LogInformation("Loop body node {NodeId} waits: the run waits with it", nodeDef.Id);
+            throw;
         }
         catch (Exception ex)
         {
@@ -717,27 +834,166 @@ internal sealed class WorkflowGraphOrchestrator : GraphOrchestrator
 
         // Recurse into successors: by Out, or by the exit the step chose (Error, when it failed)
         var exitPort = StepExits.ChosenExit(loopExits) ?? "out";
-        var successors = _definition.Connections.Where(c => string.Equals(c.From, nodeId, StringComparison.OrdinalIgnoreCase) && string.Equals(c.FromPort, exitPort, StringComparison.OrdinalIgnoreCase)).Select(c => c.To).ToList();
+        var followed = await FollowInLoopBodyAsync(nodeId, exitPort, callNumber, ct).ConfigureAwait(false);
+        if (followed.IsFailure)
+            return followed;
+
+        return OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(_definition, loopOutputs, _context.ExecutedNodes));
+    }
+
+    /// <summary>
+    /// Runs an If, a Switch or another loop that sits inside a loop body, and goes on by the exit it chose. Without this the
+    /// body stopped at the first If: a workflow built and validated with no error, and did nothing from there on.
+    /// </summary>
+    private async ValueTask<OperationResult<WorkflowRunResult>> ExecuteLoopBodyControlFlowAsync(WorkflowNodeDefinition nodeDef, int callNumber, CancellationToken ct)
+    {
+        var state = _context.State;
+        var controlFlow = (IControlFlowNode)_nodes.Create(nodeDef.NodeType); // a new node for this call, as for any other step of the body
+
+        UpsertStep(
+            _runIdStr,
+            nodeDef.Id,
+            step =>
+            {
+                step.Name = nodeDef.Id;
+                step.Status = RunStatus.Running;
+                step.Inputs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            }
+        );
+        await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, nodeDef.Id, WorkflowNodeRunState.Running.ToString()), false).ConfigureAwait(false);
+        await _emitNodeStartedAsync(_runId, _workflowId, nodeDef.Id, nodeDef.NodeType, state, ct).ConfigureAwait(false);
+
+        var config = new NodeConfig(_definition, nodeDef, state);
+        var workflowRun = GetRun(_runIdStr);
+        var runExecution = workflowRun?.Execution;
+        var services = new WorkflowRunServices(
+            runId: _runId,
+            checkpointAsync: async ct2 =>
+            {
+                if (GetRunControl(_runIdStr) is { } ctrl)
+                    await ctrl.CheckpointAsync(ct2).ConfigureAwait(false);
+            },
+            publishStatus: msg => AppendStepLog(_runIdStr, nodeDef.Id, msg),
+            updateTrace: _ => { },
+            logger: _logger,
+            executionId: runExecution?.ExecutionId,
+            streamId: runExecution?.StreamId,
+            callNumber: callNumber,
+            run: workflowRun
+        );
+
+        ControlFlowResult chosen;
+        try
+        {
+            config.ResolveAll();
+            chosen = await controlFlow.EvaluateAsync(config, services, ct).ConfigureAwait(false);
+        }
+        catch (Agentivity.Infrastructure.Workflows.Interactions.WorkflowWaitException)
+        {
+            _waitingInBody = nodeDef.Id;
+            UpsertStep(_runIdStr, nodeDef.Id, step => step.Status = RunStatus.WaitingForInput);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var failed = $"Loop body node '{nodeDef.Id}' failed to choose where to go: {ex.Message}";
+            _logger.LogError(ex, "Control flow evaluation failed for loop body node {NodeId}", nodeDef.Id);
+            return Stopped(nodeDef.Id, failed);
+        }
+
+        var outputs = new Dictionary<string, object?>(chosen.Outputs ?? new Dictionary<string, object?>(), StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in outputs)
+            state[$"{nodeDef.Id}.{pair.Key}"] = pair.Value;
+
+        string? exitPort;
+        switch (chosen.Type)
+        {
+            case ControlFlowType.Branch:
+                exitPort = chosen.ExitPort;
+                break;
+
+            case ControlFlowType.Loop:
+                if (_loopsRunning.Contains(nodeDef.Id))
+                    return Stopped(nodeDef.Id, LoopBodyLimits.CannotRunInsideItself(nodeDef.Id));
+                var nested = await ExecuteLoopAsync(nodeDef.Id, chosen, ct).ConfigureAwait(false);
+                if (nested.IsFailure)
+                    return nested;
+                exitPort = chosen.CompletePort;
+                break;
+
+            case ControlFlowType.LoopComplete:
+                exitPort = chosen.CompletePort;
+                break;
+
+            case ControlFlowType.Continue:
+                exitPort = chosen.ExitPort ?? "out";
+                break;
+
+            case ControlFlowType.Skip:
+                exitPort = null; // Nothing after it in this round.
+                break;
+
+            default:
+                return Stopped(nodeDef.Id, $"Loop body node '{nodeDef.Id}' asked for something this loop does not know how to do ({chosen.Type}).");
+        }
+
+        UpsertStep(
+            _runIdStr,
+            nodeDef.Id,
+            step =>
+            {
+                step.Status = RunStatus.Completed;
+                step.Outputs = outputs;
+            }
+        );
+        await _notifyAsync(_runId, WorkflowRunStreamNotifications.NodeUpdated(_runId, nodeDef.Id, WorkflowNodeRunState.Completed.ToString()), false).ConfigureAwait(false);
+        await _emitNodeCompletedAsync(_runId, _workflowId, nodeDef.Id, nodeDef.NodeType, state, ct).ConfigureAwait(false);
+
+        if (exitPort is not null)
+        {
+            var followed = await FollowInLoopBodyAsync(nodeDef.Id, exitPort, callNumber, ct).ConfigureAwait(false);
+            if (followed.IsFailure)
+                return followed;
+        }
+
+        return OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(_definition, outputs, _context.ExecutedNodes));
+    }
+
+    /// <summary>What comes after a body step by the exit it took, run in turn. A link back to a loop already running closes the round.</summary>
+    private async ValueTask<OperationResult<WorkflowRunResult>> FollowInLoopBodyAsync(string nodeId, string exitPort, int callNumber, CancellationToken ct)
+    {
+        var successors = _definition
+            .Connections.Where(c => string.Equals(c.From, nodeId, StringComparison.OrdinalIgnoreCase) && string.Equals(c.FromPort, exitPort, StringComparison.OrdinalIgnoreCase))
+            .Select(c => c.To)
+            .ToList();
 
         foreach (var successorId in successors)
         {
-            // Skip loop boundary nodes (control-flow nodes)
-            if (IsLoopBoundaryNode(successorId))
-                continue;
+            if (_loopsRunning.Contains(successorId, StringComparer.OrdinalIgnoreCase))
+                continue; // Back to the loop that is running: this round is done, the next item starts it again.
 
             var successorResult = await ExecuteLoopBodyNodeAsync(successorId, callNumber, ct).ConfigureAwait(false);
             if (successorResult.IsFailure)
                 return successorResult;
         }
 
-        return OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(_definition, loopOutputs, _context.ExecutedNodes));
+        return OperationResult<WorkflowRunResult>.Success(new WorkflowRunResult(_definition, new Dictionary<string, object?>(), _context.ExecutedNodes));
     }
 
-    private bool IsLoopBoundaryNode(string nodeId)
+    private static string LoopResumeKey(string loopNodeId) => $"__loop_resume.{loopNodeId}";
+
+    /// <summary>A body step that cannot go on: the step is marked failed, and the loop stops with what happened.</summary>
+    private OperationResult<WorkflowRunResult> Stopped(string nodeId, string why)
     {
-        var nodeDef = _definition.FindNode(nodeId);
-        if (nodeDef is null)
-            return false;
-        return _nodes.GetPrototype(nodeDef.NodeType) is IControlFlowNode;
+        UpsertStep(
+            _runIdStr,
+            nodeId,
+            step =>
+            {
+                step.Status = RunStatus.Failed;
+                step.Error = why;
+            }
+        );
+        return OperationResult<WorkflowRunResult>.Failure(why);
     }
 }

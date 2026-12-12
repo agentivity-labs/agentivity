@@ -41,6 +41,9 @@ internal sealed class WorkflowNodeTask : GraphTask
     private readonly ISystemResourceMonitor _resourceMonitor;
     private readonly ILogger _logger;
 
+    /// <summary>The step this task runs. The task's own id is the step's, or the step's with its round when a loop runs it again.</summary>
+    internal string NodeId => _node.Id;
+
     /// <summary>
     /// Carries the handler result after successful completion (non-null).
     /// Available to <see cref="WorkflowEngine"/> after <see cref="GraphTaskResult.Completed"/> is returned.
@@ -83,9 +86,10 @@ internal sealed class WorkflowNodeTask : GraphTask
         IAgentTelemetryEmitter telemetryEmitter,
         ILogger logger,
         string[] dependsOn,
-        ISystemResourceMonitor? resourceMonitor = null
+        ISystemResourceMonitor? resourceMonitor = null,
+        string? taskId = null
     )
-        : base(node.Id, dependsOn)
+        : base(taskId ?? node.Id, dependsOn)
     {
         _definition = definition;
         _node = node;
@@ -125,7 +129,8 @@ internal sealed class WorkflowNodeTask : GraphTask
         _logger.LogDebug("Executing workflow node {Workflow}:{NodeId} ({Handler})", _definition.Name, _node.Id, _workflowNode.Name);
 
         var config = new NodeConfig(_definition, _node, _state);
-        var runExecution = GetRun(_runIdStr)?.Execution;
+        var workflowRun = GetRun(_runIdStr);
+        var runExecution = workflowRun?.Execution;
         var services = new WorkflowRunServices(
             runId: _runId,
             checkpointAsync: async ct =>
@@ -144,7 +149,8 @@ internal sealed class WorkflowNodeTask : GraphTask
             correlationContext: BuildCorrelationContext(_runId, _definition.Id, _node.Id),
             logger: _logger,
             executionId: runExecution?.ExecutionId,
-            streamId: runExecution?.StreamId
+            streamId: runExecution?.StreamId,
+            run: workflowRun
         );
 
         try
@@ -172,9 +178,21 @@ internal sealed class WorkflowNodeTask : GraphTask
             {
                 cfResult = await controlFlowNode.EvaluateAsync(config, services, cancellationToken).ConfigureAwait(false);
             }
+            catch (WorkflowWaitException suspended)
+            {
+                RecordSuspension(suspended);
+                throw;
+            }
             catch (Exception ex)
             {
                 return GraphTaskResult.Failed($"Control flow evaluation failed for node '{_node.Id}': {ex.Message}");
+            }
+
+            // A step that chose its Error exit with nothing on it failed: the workflow stops, as for any other step.
+            if (string.Equals(cfResult.ExitPort, StepExits.Error, StringComparison.OrdinalIgnoreCase) && StepExits.GoOnByError(_definition, _node.Id, string.Empty) is null)
+            {
+                string reason = cfResult.Outputs is not null && cfResult.Outputs.TryGetValue(StepExits.Error, out object? said) && said is string { Length: > 0 } text ? text : $"Node '{_node.Id}' failed.";
+                return GraphTaskResult.Failed(reason);
             }
 
             ControlFlowResult = cfResult;
@@ -183,22 +201,21 @@ internal sealed class WorkflowNodeTask : GraphTask
 
         // --- Standard node execution ---
         IDictionary<string, object?>? handlerResult;
+        // The step as its trace shows it, at its place in the execution: its name, its type, how long it took and whether it ended well
+        // (one that waits for a person is noted when it is taken up again and ends).
+        using var usage = Agentivity.Infrastructure.Core.Llm.Usage.LlmCallScope.Inside(config.Node.Id);
+        var stepStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        var stepName = config.Node.Metadata.TryGetValue("displayName", out var shown) && shown?.ToString() is { Length: > 0 } displayName ? displayName : config.Node.Id;
+        ValueTask NoteStepAsync(bool succeeded, string? error) =>
+            Agentivity.Infrastructure.Core.Llm.Usage.TraceSpans.NoteAsync(
+                Agentivity.Infrastructure.Core.Llm.Usage.TraceSpans.Step, stepName, config.Node.NodeType, System.Diagnostics.Stopwatch.GetElapsedTime(stepStarted), succeeded, error);
         try
         {
             handlerResult = await _workflowNode.ExecuteAsync(config, services, cancellationToken).ConfigureAwait(false);
         }
         catch (WorkflowWaitException suspended)
         {
-            SuspendedBy = suspended; // kept for backward compat (e.g. tests inspecting the property)
-            // Record in the shared context so WorkflowExecutionStore can persist the HIL state
-            // when GraphHost calls SaveAsync after catching the IGraphSignalException.
-            try
-            {
-                Context<WorkflowGraphContext>().RecordHilSuspension(_node.Id, suspended);
-            }
-            catch
-            { /* context not available in isolation */
-            }
+            RecordSuspension(suspended);
             throw; // propagate as IGraphSignalException → GraphHost handles persistence
         }
         catch (OperationCanceledException)
@@ -207,8 +224,11 @@ internal sealed class WorkflowNodeTask : GraphTask
         }
         catch (Exception ex)
         {
+            await NoteStepAsync(false, ex.Message).ConfigureAwait(false);
             return Failed($"Execution of node '{_node.Id}' failed: {ex.Message}");
         }
+
+        await NoteStepAsync(handlerResult is not null, handlerResult is null ? "It returned no result." : null).ConfigureAwait(false);
 
         if (handlerResult is null)
         {
@@ -217,6 +237,20 @@ internal sealed class WorkflowNodeTask : GraphTask
 
         HandlerResult = handlerResult;
         return GraphTaskResult.Completed(handlerResult);
+    }
+
+    private void RecordSuspension(WorkflowWaitException suspended)
+    {
+        SuspendedBy = suspended; // kept for backward compat (e.g. tests inspecting the property)
+        // Record in the shared context so WorkflowExecutionStore can persist the HIL state
+        // when GraphHost calls SaveAsync after catching the IGraphSignalException.
+        try
+        {
+            Context<WorkflowGraphContext>().RecordHilSuspension(_node.Id, suspended);
+        }
+        catch
+        { /* context not available in isolation */
+        }
     }
 
     /// <summary>The step failed: it goes on by its Error exit when that exit leads somewhere, otherwise the workflow stops (<see cref="StepExits"/>).</summary>

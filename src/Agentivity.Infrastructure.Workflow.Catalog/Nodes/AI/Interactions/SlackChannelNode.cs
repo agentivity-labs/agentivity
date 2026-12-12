@@ -6,6 +6,8 @@ using Agentivity.Infrastructure.Workflow.Services.CredentialsManagement;
 using Agentivity.Infrastructure.Workflows.Interactions;
 using Agentivity.Infrastructure.Workflows.Nodes;
 using Agentivity.Infrastructure.Workflows.Resources;
+using Agentivity.Infrastructure.Workflow.Catalog.Nodes.App.Connectors;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace Agentivity.Infrastructure.Workflow.Catalog.Nodes.AI.Interactions;
@@ -13,7 +15,7 @@ namespace Agentivity.Infrastructure.Workflow.Catalog.Nodes.AI.Interactions;
 /// <summary>
 /// Slack channel resource node for Slack-based user interactions.
 /// </summary>
-public sealed class SlackChannelNode : ResourceNode, IInteractionChannel, IHumanInteractionChannel, IAgentHumanLoopCapabilityProvider
+public sealed class SlackChannelNode : ConnectorToolNode, IInteractionChannel, IHumanInteractionChannel, IAgentHumanLoopCapabilityProvider
 {
     private const string AskHumanToolName = "ask_human";
     private readonly SlackService _slackService;
@@ -21,30 +23,28 @@ public sealed class SlackChannelNode : ResourceNode, IInteractionChannel, IHuman
 
     public string ChannelType => "slack";
 
-    public SlackChannelNode(CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILogger<SlackChannelNode> logger)
-        : base("ai.interactions.slack")
+    public SlackChannelNode(CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILogger<SlackChannelNode> logger, IConfiguration? configuration = null)
+        : this(new SlackService(credentialsService, httpClientFactory, logger, configuration)) { }
+
+    private SlackChannelNode(SlackService slackService)
+        : base("ai.interactions.slack", slackService, NodeIcon.Material(0xe7ef, "#4a154b"), ResourcePortCategory.InteractionChannel)
     {
-        ArgumentNullException.ThrowIfNull(credentialsService);
-        ArgumentNullException.ThrowIfNull(httpClientFactory);
-        _slackService = new SlackService(credentialsService, httpClientFactory, logger ?? throw new ArgumentNullException(nameof(logger)));
+        _slackService = slackService;
 
-        ResourceNodeRegistry.Register(Name, ResourcePortCategory.InteractionChannel);
-
-        DefineMetadata("Slack Channel", "Slack workspace channel for delivering interaction requests and collecting responses.", "ai.interactions", whenToUse: "To ask people in Slack and take their reply from there, for an AI Agent or an interaction step. Needs a Slack bot token and the ID of the Slack channel, copied from Slack.");
-        DefineEffects(NodeEffects.SendsMessage);
+        DefineMetadata("Slack Channel", "Connects an agent or an interaction step to Slack: it asks people there and takes their reply, and gives an agent the Slack operations you allow on this node.", "ai.interactions", whenToUse: "To ask people in Slack and take their reply from there, for an AI Agent or an interaction step, or to let an agent read and post in Slack by itself. Reading is allowed by default; allow only the changes the job needs. In a fixed workflow, use the Slack step instead.");
+        DefineEffects(NodeEffects.SendsMessage | NodeEffects.ReadsExternal | NodeEffects.WritesExternal);
 
         ClearInputPorts();
         ClearOutputPorts();
         DefineResourceOutputPort("resource", "Channel", ResourcePortCategory.InteractionChannel, maxConnections: -1);
 
         DefineCredentialsInput("credentials", "slack", "Slack API credentials (Bot token)", ui: new ArgumentUiMetadata { Group = "Connection", Order = 10 }, required: true);
-        DefineInput("default_channel", ArgumentType.Text, "Default Slack channel ID for HIL interactions", ui: new ArgumentUiMetadata { Group = "Channel", Order = 30 }, required: true);
+        DefineInput("default_channel", ArgumentType.Text, "Default Slack channel for HIL interactions", ui: new ArgumentUiMetadata { Group = "Channel", Order = 30, LiveList = "slack/channels", LiveListCredentials = "credentials" }, required: true);
         DefineInput("mention_users", ArgumentType.Text, "Users to mention (@user1, @user2)", ui: new ArgumentUiMetadata { Group = "Recipients", Order = 40 }, required: false);
         DefineInput("allowed_user_ids", ArgumentType.Text, "Optional Slack user IDs allowed to answer (comma-separated)", "", ui: new ArgumentUiMetadata { Group = "Recipients", Order = 50 }, required: false);
         DefineInput("send_initial_message", ArgumentType.Boolean, "Send the initial HIL prompt to Slack before waiting for a reply", true, ui: new ArgumentUiMetadata { Group = "Settings", Order = 60 }, required: false);
         DefineInput("timeout_minutes", ArgumentType.Number, "Response timeout in minutes (0 = no timeout)", 60, ui: new ArgumentUiMetadata { Group = "Settings", Order = 70 }, required: false);
 
-        DefineIcon(NodeIcon.Embedded("slack_channel"));
     }
 
     public async ValueTask<InteractionChannelDispatchResult> DispatchAsync(ChannelBinding channel, InteractionRequest request, CancellationToken cancellationToken = default)

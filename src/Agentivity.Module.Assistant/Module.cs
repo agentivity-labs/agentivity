@@ -31,10 +31,12 @@ public sealed class Module(bool enabled) : IModule, IModuleFeatureProvider
         // The changesets are a domain of the workspace (the mark of what was taken over kept apart), beside the folder they were
         // kept in before, never in it: a workspace module that keeps a domain as a folder would take those files for its own.
         string Domain(string name) => Path.Combine(Path.GetDirectoryName(directory.TrimEnd('/', '\\')) ?? directory, name);
-        services.AddSingleton<IWorkspaceStoreContribution>(sp => new WorkspaceStoreContribution(WorkspaceChangesetStore.ChangesetObjectTypes, sp.GetRequiredService<IWorkspaceProvisioner>().CreateStore(Domain("assistant-changesets"), new WorkspaceDomainTypes(WorkspaceChangesetStore.ChangesetObjectTypes))));
+        // A piece of work belongs to the space it was started in, like what it builds: it is listed, opened and saved there only;
+        // those made before spaces are in the default one. The mark of what was taken over is the workspace's, of no space.
+        services.AddSingleton<IWorkspaceStoreContribution>(sp => new WorkspaceStoreContribution(WorkspaceChangesetStore.ChangesetObjectTypes, sp.GetRequiredService<IWorkspaceProvisioner>().CreateStore(Domain("assistant-changesets"), new WorkspaceDomainTypes(WorkspaceChangesetStore.ChangesetObjectTypes, SpaceScoped: true))));
         services.AddSingleton<IWorkspaceStoreContribution>(sp => new WorkspaceStoreContribution(WorkspaceChangesetStore.TakeOverObjectTypes, sp.GetRequiredService<IWorkspaceProvisioner>().CreateStore(Domain("assistant-changesets-takeovers"), new WorkspaceDomainTypes(WorkspaceChangesetStore.TakeOverObjectTypes))));
         services.AddSingleton<IChangesetStore>(sp =>
-            new WorkspaceChangesetStore(sp.GetRequiredService<IWorkspaceObjectStore>(), sp.GetRequiredService<IWorkspaceObjectStore>(), directory, sp.GetRequiredService<ILogger<WorkspaceChangesetStore>>(), ChangesetOwnership.Of(sp.GetService<Microsoft.AspNetCore.Http.IHttpContextAccessor>()))
+            new WorkspaceChangesetStore(sp.GetRequiredService<IWorkspaceObjectStore>(), sp.GetRequiredService<IWorkspaceObjectStore>(), directory, sp.GetRequiredService<ILogger<WorkspaceChangesetStore>>(), ChangesetOwnership.Of(sp.GetService<Microsoft.AspNetCore.Http.IHttpContextAccessor>()), sp.GetService<WorkspaceChanges>())
         );
         services.AddSingleton<IEntityLookup, RepositoryEntityLookup>();
         services.AddSingleton<IConnectionLookup, CredentialsConnectionLookup>();
@@ -48,14 +50,22 @@ public sealed class Module(bool enabled) : IModule, IModuleFeatureProvider
         services.AddSingleton<IAssistantModelProvider, SettingsAssistantModelProvider>();
         services.AddSingleton<SpecBuilder>();
         services.AddSingleton<AssistantTools>();
+        services.AddSingleton<Agentivity.Infrastructure.Mcp.IMcpToolSource, Mcp.AssistantMcpTools>();
+        services.AddSingleton(sp => new AssistantTurns(sp.GetRequiredService<AssistantLoop>(), sp.GetService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(), sp.GetService<ILogger<AssistantTurns>>()));
+        // Winston works as a planner, a builder and a reviewer unless the configuration says otherwise (Assistant:Loop:PlanAndReview).
+        var loopOptions = configuration.GetSection("Assistant:Loop").Get<AssistantLoopOptions>() ?? new AssistantLoopOptions();
+        if (configuration["Assistant:Loop:PlanAndReview"] is null)
+            loopOptions.PlanAndReview = true;
         services.AddSingleton(sp => new AssistantLoop(
             sp.GetRequiredService<IAssistantModelProvider>(),
             sp.GetRequiredService<AssistantTools>(),
             sp.GetRequiredService<IBuilderApi>(),
             sp.GetRequiredService<IChangesetStore>(),
             sp.GetRequiredService<ICapabilityRegistry>(),
-            configuration.GetSection("Assistant:Loop").Get<AssistantLoopOptions>(),
-            sp.GetService<ILogger<AssistantLoop>>()
+            loopOptions,
+            sp.GetService<ILogger<AssistantLoop>>(),
+            // Where the edition has Schedules (read at each turn: the plan may change), what is built can be started on a rhythm.
+            scheduleBook: sp.GetService<Agentivity.Infrastructure.Hosting.IScheduleBook>()
         ));
     }
 

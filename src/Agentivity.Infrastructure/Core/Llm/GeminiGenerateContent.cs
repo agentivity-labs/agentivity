@@ -153,6 +153,8 @@ public sealed class GeminiGenerateContent : LlmApiGeneration
         {
             foreach (var image in message.Images)
             {
+                if (!string.IsNullOrWhiteSpace(image.Label))
+                    parts.Add(new Dictionary<string, object?> { ["text"] = image.Label });
                 parts.Add(new Dictionary<string, object?> { ["inline_data"] = new Dictionary<string, object?> { ["mime_type"] = image.MimeType, ["data"] = image.Base64Data } });
             }
         }
@@ -256,17 +258,25 @@ public sealed class GeminiGenerateContent : LlmApiGeneration
             var finishReason = firstCandidate.TryGetProperty("finish_reason", out var finishEl) ? finishEl.GetString() ?? string.Empty : string.Empty;
 
             var tokensUsed = 0;
-            if (root.TryGetProperty("usage_metadata", out var usage))
+            var inputTokens = 0;
+            var cachedTokens = 0;
+            // The API answers in camelCase; the snake_case form is what proxies and older responses give.
+            if (root.TryGetProperty("usageMetadata", out var usage) || root.TryGetProperty("usage_metadata", out usage))
             {
-                var totalTokens = usage.TryGetProperty("total_token_count", out var tt) ? tt.GetInt32() : 0;
-                tokensUsed = totalTokens;
+                tokensUsed = Count(usage, "totalTokenCount", "total_token_count");
+                inputTokens = Count(usage, "promptTokenCount", "prompt_token_count");
+                cachedTokens = Count(usage, "cachedContentTokenCount", "cached_content_token_count");
             }
 
-            return OperationResult<LlmConversationResponse>.Success(new LlmConversationResponse(textContent, tokensUsed, finishReason, toolCalls, null));
+            // What is not input is output: Gemini counts the model's thoughts apart from its answer.
+            return OperationResult<LlmConversationResponse>.Success(new LlmConversationResponse(textContent, tokensUsed, finishReason, toolCalls, null, CachedInputTokens: cachedTokens, InputTokens: inputTokens, OutputTokens: Math.Max(0, tokensUsed - inputTokens)));
         }
         catch (JsonException ex)
         {
             return OperationResult<LlmConversationResponse>.Failure($"Failed to parse Gemini response: {ex.Message}");
         }
     }
+
+    private static int Count(JsonElement usage, string name, string otherName) =>
+        (usage.TryGetProperty(name, out var count) || usage.TryGetProperty(otherName, out count)) && count.ValueKind == JsonValueKind.Number ? count.GetInt32() : 0;
 }

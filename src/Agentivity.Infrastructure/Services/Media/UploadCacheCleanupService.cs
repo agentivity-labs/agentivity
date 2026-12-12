@@ -37,7 +37,7 @@ public sealed class UploadCacheCleanupService : BackgroundService
                     var deletedCount = await _cacheService.CleanupExpiredAsync(stoppingToken).ConfigureAwait(false);
                     if (deletedCount > 0)
                     {
-                        var (fileCount, totalSize) = _cacheService.GetCacheStats();
+                        var (fileCount, totalSize) = await _cacheService.GetCacheStatsAsync(stoppingToken).ConfigureAwait(false);
                         _logger.LogInformation("Upload cache cleanup completed. Deleted: {DeletedCount}, Remaining: {FileCount} files ({TotalSizeMB:F2} MB)", deletedCount, fileCount, totalSize / (1024.0 * 1024.0));
                     }
                 }

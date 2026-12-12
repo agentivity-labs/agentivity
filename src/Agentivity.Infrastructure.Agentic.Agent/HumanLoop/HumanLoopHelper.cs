@@ -672,7 +672,17 @@ public static class HumanLoopHelper
                 },
             ];
 
-    public static HumanReviewResumeState ResumeAskHumanReview(PendingHumanReview pendingReview, InteractionResponse response) => HumanLoopReviewBuilder.ResumeAskHumanReview(pendingReview, response, AskHumanToolName);
+    public static HumanReviewResumeState ResumeAskHumanReview(PendingHumanReview pendingReview, InteractionResponse response, Agentivity.Infrastructure.Storage.Files.FilesForModel? given = null) => HumanLoopReviewBuilder.ResumeAskHumanReview(pendingReview, response, AskHumanToolName, given);
+
+    /// <summary>
+    /// What a model is given of the values of an answer (see <see cref="Agentivity.Infrastructure.Storage.Files.ModelValues"/>): null when
+    /// the answer is a text only. A value it cannot be given (a sound, an image no longer kept) stops the step, with why.
+    /// </summary>
+    public static async ValueTask<Agentivity.Infrastructure.Storage.Files.FilesForModel?> PrepareAnswerValuesAsync(InteractionResponse response, CancellationToken cancellationToken = default) =>
+        response.Values is { Count: > 0 } values ? await Agentivity.Infrastructure.Storage.Files.ModelValues.PrepareAsync(values, cancellationToken).ConfigureAwait(false) : null;
+
+    /// <summary>The text of the result of the question, with the values given (when there are some) as a model reads them.</summary>
+    public static string AnswerWithValues(InteractionResponse response, string valuesText) => HumanLoopReviewBuilder.AnswerWithValues(response, valuesText);
 
     /// <summary>
     /// Single implementation of <see cref="InteractionRequest"/> construction from a

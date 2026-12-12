@@ -31,6 +31,12 @@ public static class Permissions
     /// <summary>Delete executions from the history.</summary>
     public const string RunsDelete = "runs.delete";
 
+    /// <summary>
+    /// See the executions others started, and act on them (answer, stop, go on). Without it, a person sees only their own: an
+    /// execution is private to who started it.
+    /// </summary>
+    public const string RunsOthers = "runs.others";
+
     /// <summary>See the credentials (their names and kinds, never their secrets).</summary>
     public const string CredentialsRead = "credentials.read";
 
@@ -40,11 +46,11 @@ public static class Permissions
     /// <summary>Change the settings of the instance.</summary>
     public const string SettingsManage = "settings.manage";
 
-    /// <summary>Make one's own API and MCP keys.</summary>
-    public const string KeysMake = "keys.make";
-
-    /// <summary>See and revoke the keys of everyone.</summary>
+    /// <summary>Make the API keys of the spaces, change, renew and delete them, and say who owns each.</summary>
     public const string KeysManage = "keys.manage";
+
+    /// <summary>Make the webhooks that tell another system what the executions of a space do, and read what was sent.</summary>
+    public const string WebhooksManage = "webhooks.manage";
 
     /// <summary>Invite people, give them their roles, deactivate them.</summary>
     public const string UsersManage = "users.manage";
@@ -55,14 +61,17 @@ public static class Permissions
     /// <summary>See every space, make them, give their people their roles in them, archive them (given for the whole instance).</summary>
     public const string SpacesManage = "spaces.manage";
 
-    /// <summary>Read the journal of who came in and what changed.</summary>
-    public const string AuditRead = "audit.read";
+    private static readonly Lock Gate = new();
+    private static readonly List<string> Order = [];
+    private static readonly Dictionary<string, string> Known = new(StringComparer.Ordinal);
 
-    /// <summary>See the subscription of a hosted instance, subscribe, change its plan and its card, see its invoices.</summary>
-    public const string BillingManage = "billing.manage";
+    /// <summary>Each permission, with what it allows in the words of the person who gives it: those of the platform, then those modules add.</summary>
+    public static IReadOnlyDictionary<string, string> About
+    {
+        get { lock (Gate) return Order.ToDictionary(code => code, code => Known[code], StringComparer.Ordinal); }
+    }
 
-    /// <summary>Each permission, with what it allows in the words of the person who gives it.</summary>
-    public static readonly IReadOnlyDictionary<string, string> About = new Dictionary<string, string>(StringComparer.Ordinal)
+    private static readonly IReadOnlyDictionary<string, string> Platform = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         [LibraryRead] = "See the agents, teams, workflows, prompts, knowledge bases and Data Tables.",
         [LibraryEdit] = "Build them: make, change, move, version and delete them.",
@@ -71,19 +80,38 @@ public static class Permissions
         [RunsRead] = "See the executions, their steps and their results.",
         [RunsStart] = "Start agents, teams and workflows, answer them, pause and stop them, from the Studio or an AI assistant (MCP).",
         [RunsDelete] = "Delete executions from the history.",
+        [RunsOthers] = "See and act on the executions others started. Without it, each person sees only their own.",
         [CredentialsRead] = "See the credentials by name, never their secrets.",
         [CredentialsManage] = "Add, change, test and delete the credentials and their secrets.",
         [SettingsManage] = "Change the settings of the instance.",
-        [KeysMake] = "Make API and MCP keys of one's own.",
-        [KeysManage] = "See and revoke the keys of everyone.",
+        [KeysManage] = "Make the API keys of the spaces, change, renew and delete them, and choose who owns each.",
+        [WebhooksManage] = "Make the webhooks that tell another system when an execution ends or a question waits, change and delete them, and read what was sent.",
         [UsersManage] = "Invite people, give them their roles, deactivate them.",
         [RolesManage] = "Make, change and delete the roles.",
         [SpacesManage] = "See every space, make them, say who is in each with which role, and archive them.",
-        [AuditRead] = "Read the journal of who came in and what changed.",
-        [BillingManage] = "See the subscription, choose the plan, the card and see the invoices.",
     };
 
-    public static IReadOnlyCollection<string> All => [.. About.Keys];
+    static Permissions()
+    {
+        foreach (var (code, about) in Platform)
+            Add(code, about);
+    }
+
+    /// <summary>A permission a module adds, with what it allows; added once, kept in the order it came.</summary>
+    public static void Add(string code, string about)
+    {
+        lock (Gate)
+        {
+            if (!Known.ContainsKey(code))
+                Order.Add(code);
+            Known[code] = about;
+        }
+    }
+
+    public static IReadOnlyCollection<string> All
+    {
+        get { lock (Gate) return [.. Order]; }
+    }
 
     /// <summary>
     /// What a role given in a space allows there: what is in the space (its library, its data, its executions) and using the
@@ -91,7 +119,7 @@ public static class Permissions
     /// keys, the journal) and comes only from the roles given for the whole instance: an Administrator of Finance does not manage
     /// the people of the instance.
     /// </summary>
-    public static readonly IReadOnlySet<string> InSpace = new HashSet<string>(StringComparer.Ordinal) { LibraryRead, LibraryEdit, DataRead, DataEdit, RunsRead, RunsStart, RunsDelete, CredentialsRead };
+    public static readonly IReadOnlySet<string> InSpace = new HashSet<string>(StringComparer.Ordinal) { LibraryRead, LibraryEdit, DataRead, DataEdit, RunsRead, RunsStart, RunsDelete, RunsOthers, CredentialsRead };
 
     /// <summary>
     /// What a route needs that no role can give: a route the platform does not know how to judge (one added without saying what it

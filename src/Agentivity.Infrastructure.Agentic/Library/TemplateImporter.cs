@@ -22,7 +22,8 @@ public sealed partial class TemplateImporter(
     IEntityRepository<WorkflowEntity> workflows,
     LlmConnectionReplacer replacer,
     ITemplateDataTableSink? dataTables = null,
-    ITemplateKnowledgeBaseSink? knowledgeBases = null
+    ITemplateKnowledgeBaseSink? knowledgeBases = null,
+    Agentivity.Infrastructure.Hosting.IScheduleBook? schedules = null
 )
 {
     private const string ModelNodePrefix = "ai.llm.model.";
@@ -45,6 +46,9 @@ public sealed partial class TemplateImporter(
 
     private readonly record struct Resolution(string State, Item? Target, bool ByName);
 
+    /// <summary>A schedule the Template carries: what it starts is an item of the file, by its id there.</summary>
+    private sealed record Planned(int Index, string Name, Item Target, string Input, JsonObject Rhythm);
+
     public async Task<TemplateImportResult> ImportAsync(JsonObject file, TemplateImportOptions options, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(file);
@@ -58,9 +62,11 @@ public sealed partial class TemplateImporter(
         var version = Text(file, "version") ?? string.Empty;
 
         var byId = items.ToDictionary(i => i.OldId, StringComparer.OrdinalIgnoreCase);
-        var rootItem = CheckRoot(file, byId, problems);
+        var rootItems = CheckRoots(file, byId, problems);
+        var rootItem = rootItems.FirstOrDefault();
         CheckReferences(items, byId, problems);
         CheckSafety(file, problems);
+        var planned = ReadSchedules(file, byId, problems);
 
         var requires = ReadFamilies(file);
         var toConfigure = requires.Where(f => !string.Equals(f, "llm", StringComparison.OrdinalIgnoreCase)).ToList();
@@ -83,7 +89,7 @@ public sealed partial class TemplateImporter(
         }
         else if (knowledgeBases is not null)
         {
-            // A base reads with a type of data source this installation may not offer (the hosted edition does not read the server's files).
+            // A base reads with a type of data source this installation may not offer (one may not read the server's files).
             foreach (var knowledgeBase in bases.Where(b => !knowledgeBases.Reads(Text(b.Json, "sourceType") ?? string.Empty)))
             {
                 problems.Add(new TemplateProblem("entities", "knowledge_source_unavailable", $"The Knowledge Base '{knowledgeBase.Name}' reads '{Text(knowledgeBase.Json, "sourceType")}', which this installation does not offer: the Template is not imported."));
@@ -93,6 +99,22 @@ public sealed partial class TemplateImporter(
         if (problems.Count > 0)
         {
             return new TemplateImportResult(options.DryRun, templateId, name, version, null, [], new TemplateImportModel("nothing_to_adapt", null, nodesFound, 0, null), requires, toConfigure, problems, warnings);
+        }
+
+        // The schedules come only where the plan has Schedules; elsewhere the rest is imported without them, and the person is told.
+        if (planned.Count > 0 && schedules is not { Offered: true })
+        {
+            warnings.Add($"This Template starts {Count(planned.Count, "thing")} on a schedule: this plan has no Schedules, so {(planned.Count == 1 ? "it was" : "they were")} left out.");
+            planned = [];
+        }
+
+        foreach (var wrong in planned.ToList())
+        {
+            if (schedules!.ProblemOf(Element(wrong.Rhythm)) is { } problem)
+            {
+                warnings.Add($"The schedule '{wrong.Name}' is left out: {problem}");
+                planned.Remove(wrong);
+            }
         }
 
         // The model connection is chosen before anything is created: an unknown one stops the import early.
@@ -106,11 +128,15 @@ public sealed partial class TemplateImporter(
 
         Remap(items, byId);
         var root = new TemplateRoot(ToLibraryKind(rootItem.Kind), rootItem.NewId);
+        IReadOnlyList<TemplateRoot> roots = [.. rootItems.Select(r => new TemplateRoot(ToLibraryKind(r.Kind), r.NewId))];
 
         if (options.DryRun)
         {
             var preview = items.Select(i => new TemplateImportItem(i.Kind, i.OldId, i.NewId, i.Name, "would_create")).ToList();
-            return new TemplateImportResult(true, templateId, name, version, root, preview, ModelPlan(options, credential, nodesFound), requires, toConfigure, problems, warnings) { ItemsToConfigure = ItemsToConfigure(items) };
+            preview.AddRange(planned.Select(p => new TemplateImportItem(ScheduleKind, $"{ScheduleKind}:{p.Index}", string.Empty, p.Name, "would_create")));
+            if (planned.Count > 0)
+                warnings.Add(PausedNote(planned.Count));
+            return new TemplateImportResult(true, templateId, name, version, root, preview, ModelPlan(options, credential, nodesFound), requires, toConfigure, problems, warnings) { ItemsToConfigure = ItemsToConfigure(items), Roots = roots };
         }
 
         // One place for the whole Template: found, or made, in each library that receives something, before the first item.
@@ -132,9 +158,70 @@ public sealed partial class TemplateImporter(
             throw;
         }
 
-        var model = await AdaptModelAsync(options, credential, root, items, nodesFound, cancellationToken).ConfigureAwait(false);
+        var model = await AdaptModelAsync(options, credential, roots, items, nodesFound, cancellationToken).ConfigureAwait(false);
         var done = items.Select(i => new TemplateImportItem(i.Kind, i.OldId, i.NewId, i.Name, "created")).ToList();
-        return new TemplateImportResult(false, templateId, name, version, root, done, model, requires, toConfigure, problems, warnings) { ItemsToConfigure = ItemsToConfigure(items) };
+
+        // Made paused, once what they start exists: nothing starts on its own before the person has set the Template up (its
+        // connections, its settings) and turned them on. A schedule the plan refuses (too many, too often) leaves the rest imported.
+        var by = options.By ?? Agentivity.Infrastructure.Identity.Caller.LocalOwner;
+        var paused = 0;
+        foreach (var schedule in planned)
+        {
+            var outline = new Agentivity.Infrastructure.Hosting.ScheduleOutline(schedule.Name, schedule.Target.Kind, schedule.Target.NewId, schedule.Input, Element(schedule.Rhythm), Active: false);
+            var (madeId, refused) = await schedules!.CreateAsync(outline, by, cancellationToken).ConfigureAwait(false);
+            if (madeId is null)
+            {
+                warnings.Add($"The schedule '{schedule.Name}' was not made: {refused}");
+                continue;
+            }
+
+            done.Add(new TemplateImportItem(ScheduleKind, $"{ScheduleKind}:{schedule.Index}", madeId, schedule.Name, "created"));
+            paused++;
+        }
+
+        if (paused > 0)
+            warnings.Add(PausedNote(paused));
+        return new TemplateImportResult(false, templateId, name, version, root, done, model, requires, toConfigure, problems, warnings) { ItemsToConfigure = ItemsToConfigure(items), Roots = roots };
+    }
+
+    /// <summary>A schedule among what an import makes (kept apart from the entities of the file, in <c>schedules</c>).</summary>
+    public const string ScheduleKind = "schedule";
+
+    private static string Count(int n, string what) => n == 1 ? $"one {what}" : $"{n} {what}s";
+
+    private static string PausedNote(int n) => $"{(n == 1 ? "Its schedule is" : $"Its {n} schedules are")} made paused: turn {(n == 1 ? "it" : "them")} on in Schedules once the Template is set up.";
+
+    private static JsonElement Element(JsonObject json) => JsonDocument.Parse(json.ToJsonString()).RootElement.Clone();
+
+    /// <summary>
+    /// The schedules of the file: <c>schedules</c>, each <c>{ "name", "target", "input", "rhythm", "active" }</c>, the target being
+    /// the id of an agent, a team or a workflow of the file. One that points elsewhere makes the file wrong.
+    /// </summary>
+    private static List<Planned> ReadSchedules(JsonObject file, Dictionary<string, Item> byId, List<TemplateProblem> problems)
+    {
+        var planned = new List<Planned>();
+        if (file["schedules"] is not JsonArray list)
+            return planned;
+
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (list[i] is not JsonObject entry || entry["rhythm"] is not JsonObject rhythm)
+            {
+                problems.Add(new TemplateProblem("schedules", "invalid_schedule", "A schedule of the Template says neither what it starts nor when."));
+                continue;
+            }
+
+            var label = Text(entry, "name") ?? $"schedule {i + 1}";
+            if (Text(entry, "target") is not { } target || !byId.TryGetValue(target, out var item) || item.Kind is not ("agent" or "team" or "workflow"))
+            {
+                problems.Add(new TemplateProblem("schedules", "reference_not_found", $"The schedule '{label}' starts something that is not in the Template."));
+                continue;
+            }
+
+            planned.Add(new Planned(i, label, item, entry["input"] is JsonValue v && v.TryGetValue<string>(out var input) ? input : string.Empty, (JsonObject)rhythm.DeepClone()));
+        }
+
+        return planned;
     }
 
     /// <summary>What was (or would be) created without the author's own settings, under its new identifier.</summary>
@@ -247,21 +334,33 @@ public sealed partial class TemplateImporter(
         return null;
     }
 
-    private static Item? CheckRoot(JsonObject file, Dictionary<string, Item> byId, List<TemplateProblem> problems)
+    /// <summary>
+    /// Its Solutions: <c>roots</c> when it holds several that work together, else its <c>root</c> (a file of one Solution, as every
+    /// older file). Each is an agent, a team or a workflow of the file; the first is the root.
+    /// </summary>
+    private static List<Item> CheckRoots(JsonObject file, Dictionary<string, Item> byId, List<TemplateProblem> problems)
     {
-        if (file["root"] is not JsonObject root || Text(root, "id") is not { } rootId || Text(root, "kind")?.ToLowerInvariant() is not { } rootKind)
+        var named = file["roots"] is JsonArray { Count: > 0 } several ? [.. several] : new List<JsonNode?> { file["root"] };
+        var found = new List<Item>();
+        foreach (var node in named)
         {
-            problems.Add(new TemplateProblem("root", "root_missing", "The Template does not say which item is its root."));
-            return null;
+            if (node is not JsonObject root || Text(root, "id") is not { } rootId || Text(root, "kind")?.ToLowerInvariant() is not { } rootKind)
+            {
+                problems.Add(new TemplateProblem("root", "root_missing", "The Template does not say which item is its root."));
+                return [];
+            }
+
+            if (!byId.TryGetValue(rootId, out var item) || item.Kind != rootKind || TemplateReferences.IsAsset(item.Kind))
+            {
+                problems.Add(new TemplateProblem("root", "root_not_found", "The root is not one of the Template's agents, teams or workflows."));
+                return [];
+            }
+
+            if (!found.Contains(item))
+                found.Add(item);
         }
 
-        if (!byId.TryGetValue(rootId, out var item) || item.Kind != rootKind || TemplateReferences.IsAsset(item.Kind))
-        {
-            problems.Add(new TemplateProblem("root", "root_not_found", "The root is not one of the Template's agents, teams or workflows."));
-            return null;
-        }
-
-        return item;
+        return found;
     }
 
     private static IReadOnlyList<string> ReadFamilies(JsonObject file) =>
@@ -548,7 +647,7 @@ public sealed partial class TemplateImporter(
             : new TemplateImportModel("will_adapt", credential, nodesFound, 0, null);
     }
 
-    private async Task<TemplateImportModel> AdaptModelAsync(TemplateImportOptions options, LlmReplacementCredential? credential, TemplateRoot root, List<Item> items, int nodesFound, CancellationToken cancellationToken)
+    private async Task<TemplateImportModel> AdaptModelAsync(TemplateImportOptions options, LlmReplacementCredential? credential, IReadOnlyList<TemplateRoot> roots, List<Item> items, int nodesFound, CancellationToken cancellationToken)
     {
         var plan = ModelPlan(options, credential, nodesFound);
         if (plan.Status != "will_adapt")
@@ -559,7 +658,7 @@ public sealed partial class TemplateImporter(
         try
         {
             var scope = items.Select(i => i.NewId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var report = await replacer.ReplaceAsync([new LlmReplacementRoot(root.Kind, root.Id)], credential!.Id, dryRun: false, scope, cancellationToken).ConfigureAwait(false);
+            var report = await replacer.ReplaceAsync([.. roots.Select(r => new LlmReplacementRoot(r.Kind, r.Id))], credential!.Id, dryRun: false, scope, cancellationToken).ConfigureAwait(false);
             var failed = report.Items.Count(i => i.Status == "failed");
             return report.NodesReplaced == 0
                 ? new TemplateImportModel("already_using", credential, nodesFound, 0, null)

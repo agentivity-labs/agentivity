@@ -42,4 +42,9 @@ public interface IResourceBindingReader
 /// The raw JSON of the schema object describing the widget's arguments. Declared as a JSON object on the
 /// channel (never a string holding JSON); required, since a widget with no schema gives the agent nothing to fill.
 /// </param>
-public sealed record AgUiCustomWidgetDefinition(string Name, string Description, string? ParametersSchema);
+/// <param name="WaitAnswer">
+/// Whether the widget asks the person something and the run waits for the answer (<c>waitAnswer: true</c> on the channel): it is
+/// then only sent with "ask". Otherwise it only shows something and is sent like a text, in "send" as in "ask" (most custom
+/// widgets: a cover, a summary, a map).
+/// </param>
+public sealed record AgUiCustomWidgetDefinition(string Name, string Description, string? ParametersSchema, bool WaitAnswer = false);

@@ -31,7 +31,7 @@ public sealed class AIAgentReadDocumentToolNode : ResourceNode, IAgentTool
   "properties": {
     "file_id": {
       "type": "string",
-      "description": "The fileId of the uploaded document — taken from the reply of the SourceInput widget ({\"kind\":\"file\",\"fileId\":\"…\",\"name\":\"…\"})."
+      "description": "The id of the document: the id of a file given in answer (by a SourceInput, a form) or with a message."
     },
     "max_chars": {
       "type": "integer",
@@ -95,8 +95,15 @@ public sealed class AIAgentReadDocumentToolNode : ResourceNode, IAgentTool
             maxChars = Math.Min(requested, MaxMaxChars);
         }
 
-        UploadRef? upload = _uploads.Find(fileId);
+        UploadRef? upload = await _uploads.FindAsync(fileId, cancellationToken).ConfigureAwait(false);
         byte[]? bytes = upload is null ? null : await _uploads.ReadBytesAsync(fileId, cancellationToken).ConfigureAwait(false);
+        if ((upload is null || bytes is null) && Agentivity.Infrastructure.Storage.Files.WorkspaceFiles.Current is { } files && await files.FindAsync(fileId, cancellationToken).ConfigureAwait(false) is { } kept)
+        {
+            // A file the workspace keeps: one given with a message, one a step made.
+            bytes = await files.ReadAllBytesAsync(kept.File, cancellationToken).ConfigureAwait(false);
+            upload = bytes is null ? null : new UploadRef(kept.File.Id, kept.File.Name ?? kept.File.Id, kept.File.MimeType ?? Agentivity.Domain.Arguments.FileRef.GuessMimeType(kept.File.Name), bytes.LongLength, kept.CreatedAt);
+        }
+
         if (upload is null || bytes is null)
         {
             return McpToolResultJson.CreateFailedResult($"No uploaded file '{fileId}' was found — it may have expired. Ask the user to upload the document again.", "document_not_found");
@@ -105,6 +112,16 @@ public sealed class AIAgentReadDocumentToolNode : ResourceNode, IAgentTool
         DocumentExtractionResult result = await _dispatcher.ExtractAsync(new DocumentExtractionRequest(bytes, upload.Name), cancellationToken).ConfigureAwait(false);
         if (!result.Success)
         {
+            // A scan, or a photo of a document: no text to give back; a model that sees images reads it when it is given with a message.
+            bool image = upload.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+            if (image || (upload.Name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) && Services.Documents.Pdf.ScannedPages.Of(bytes).Count > 0))
+            {
+                return McpToolResultJson.CreateFailedResult(
+                    $"'{upload.Name}' is {(image ? "an image" : "a scan")}: it holds no text to read here. When it was given with a message, you were shown it{(image ? "" : ", page by page,")} with that message: read it from there. Otherwise ask the person to send it with their message.",
+                    "document_is_a_scan"
+                );
+            }
+
             return McpToolResultJson.CreateFailedResult($"'{upload.Name}' could not be read: {result.Error ?? "unknown error"}", "document_unreadable");
         }
 

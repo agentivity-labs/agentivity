@@ -36,6 +36,15 @@ public interface IGraphHost
     ValueTask ResumeAsync(GraphId graphId);
 
     /// <summary>
+    /// Asks the graph to suspend at its next safe point: it starts no new task, lets those in progress finish, then ends —
+    /// <see cref="AwaitCompletionAsync"/> gives <see cref="GraphTaskStatus.Suspended"/> with
+    /// <see cref="GraphExecutionResult.SuspendedOnRequest"/>, and its restore point is saved (unless its profile keeps none).
+    /// Nothing waits in memory: submitted again with that restore point, the graph goes on where it stopped, nothing done again.
+    /// Does nothing for a graph already ended.
+    /// </summary>
+    ValueTask SuspendAsync(GraphId graphId);
+
+    /// <summary>
     /// Cancels all active and future task executions for the graph.
     /// <see cref="AwaitCompletionAsync"/> will throw <see cref="OperationCanceledException"/>.
     /// </summary>

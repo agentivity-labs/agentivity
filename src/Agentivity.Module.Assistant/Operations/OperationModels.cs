@@ -23,7 +23,16 @@ public sealed record BuilderOperation(string Op, JsonObject Args)
         return new BuilderOperation(op, args);
     }
 
-    public string? Text(string name) => Args[name] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s.Trim() : null;
+    /// <summary>
+    /// The argument as text: a string, or a number or a yes/no as it is written (<c>position=0</c> is the position "0", a name made of
+    /// digits is that name). Null when it is not given, blank, or a list or an object.
+    /// </summary>
+    public string? Text(string name) => Args[name] is JsonValue v && v.GetValueKind() switch
+    {
+        System.Text.Json.JsonValueKind.String => v.GetValue<string>(),
+        System.Text.Json.JsonValueKind.Number or System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False => v.ToJsonString(),
+        _ => null,
+    } is { } s && !string.IsNullOrWhiteSpace(s) ? s.Trim() : null;
 
     public bool Has(string name) => Args.ContainsKey(name);
 

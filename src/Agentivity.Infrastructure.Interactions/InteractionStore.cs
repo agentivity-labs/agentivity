@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Agentivity.Infrastructure.Core;
+using Agentivity.Infrastructure.Execution.History;
 using Agentivity.Infrastructure.Options;
 using Agentivity.Observability.Contracts.Events;
 using Microsoft.Extensions.Logging;
@@ -18,9 +19,6 @@ public interface IInteractionRequestStore
 
     ValueTask<InteractionResponse?> GetResponseAsync(Guid requestId, CancellationToken cancellationToken = default);
 
-    /// <summary>Waits until a response is saved for the given request, or the cancellation token fires.</summary>
-    Task<InteractionResponse> WaitForResponseAsync(Guid requestId, CancellationToken cancellationToken = default);
-
     bool RemoveRequest(Guid requestId);
 
     /// <summary>Returns all pending requests (requests without a response).</summary>
@@ -31,15 +29,31 @@ public interface IInteractionRequestStore
 }
 
 /// <summary>
-/// In-memory store for pending interaction requests and their responses,
-/// backed by file persistence so requests survive app restarts.
+/// In-memory store for pending interaction requests and their responses, kept in the history of the workspace (its database) so that
+/// requests survive app restarts — or in files where there is no database (a test). The files kept before are taken into the database
+/// the first time.
 /// Generic: usable by workflows, agents, teams or any run kind.
 /// </summary>
-public sealed class InteractionStore : IInteractionRequestStore
+public sealed class InteractionStore : IInteractionRequestStore, IExecutionHistoryPart
 {
+    // A question still waiting keeps its execution, however old: nothing not finished is cleaned.
+    public bool Waits(string executionId, IReadOnlyCollection<string> runIds) =>
+        _requests.Values.Any(r => !_responses.ContainsKey(r.Id) && (string.Equals(r.ExecutionId, executionId, StringComparison.OrdinalIgnoreCase) || runIds.Contains(r.RunId.ToString("D"), StringComparer.OrdinalIgnoreCase)));
+
+    public ValueTask ForgetAsync(string executionId, IReadOnlyCollection<string> runIds, CancellationToken cancellationToken = default)
+    {
+        foreach (var request in _requests.Values.Where(r => string.Equals(r.ExecutionId, executionId, StringComparison.OrdinalIgnoreCase) || runIds.Contains(r.RunId.ToString("D"), StringComparer.OrdinalIgnoreCase)).ToList())
+        {
+            _responses.TryRemove(request.Id, out _);
+            _requests.TryRemove(request.Id, out _);
+            if (_history is null)
+                DeleteRequestFile(request.Id);
+        }
+        return ValueTask.CompletedTask;
+    }
+
     private readonly ConcurrentDictionary<Guid, InteractionRequest> _requests = new();
     private readonly ConcurrentDictionary<Guid, InteractionResponse> _responses = new();
-    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<InteractionResponse>> _waiters = new();
     private readonly string _interactionsPath;
     private readonly ILogger<InteractionStore> _logger;
     private readonly IRunEventBus? _eventBus;
@@ -51,14 +65,61 @@ public sealed class InteractionStore : IInteractionRequestStore
         WriteIndented = true,
     };
 
-    public InteractionStore(IOptions<WaitingRunStorageOptions> options, ILogger<InteractionStore> logger, IRunEventBus? eventBus = null)
+    private readonly IHistoryStore? _history;
+
+    public InteractionStore(IOptions<WaitingRunStorageOptions> options, ILogger<InteractionStore> logger, IRunEventBus? eventBus = null, Agentivity.Infrastructure.Identity.IQuestionAskedNotice? asked = null, IHistoryStore? history = null)
     {
+        _asked = asked;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _eventBus = eventBus;
+        _history = history;
         _interactionsPath = Path.Combine(PathResolver.Resolve(options.Value.StoragePath), "waitingforinput", "interactions");
 
-        RestoreFromDisk();
+        if (history is null)
+            RestoreFromDisk();
+        else
+            // Once, as the store is made: the requests kept in files before go into the database, then all are read from it.
+            RestoreFromHistoryAsync(history).GetAwaiter().GetResult();
     }
+
+    private async Task RestoreFromHistoryAsync(IHistoryStore history)
+    {
+        HistoryTakeOver.RemoveOldAside(_interactionsPath, _logger);
+        if (Directory.Exists(_interactionsPath))
+        {
+            var rows = new List<HistoryRow>();
+            var unreadable = 0;
+            foreach (var file in Directory.EnumerateFiles(_interactionsPath, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    var json = await File.ReadAllTextAsync(file).ConfigureAwait(false);
+                    if (JsonSerializer.Deserialize<InteractionRequest>(json, SerializerOptions) is { } request)
+                        rows.Add(RowOf(request, json));
+                    else
+                        unreadable++;
+                }
+                catch (Exception ex) when (ex is JsonException or IOException)
+                {
+                    unreadable++;
+                    _logger.LogWarning(ex, "{File} could not be read as an interaction request: left in its folder", file);
+                }
+            }
+            var fresh = await history.SaveManyAsync(rows, onlyNew: true).ConfigureAwait(false);
+            _logger.LogInformation("Interaction requests: {Files} file(s) taken into the database, {New} new, {Unreadable} unreadable", rows.Count + unreadable, fresh, unreadable);
+            if (unreadable == 0)
+                HistoryTakeOver.Rename(_interactionsPath, _logger);
+        }
+
+        foreach (var row in await history.ListAsync(HistoryKinds.Question).ConfigureAwait(false))
+            if (JsonSerializer.Deserialize<InteractionRequest>(row.Record, SerializerOptions) is { } request)
+                _requests[request.Id] = request;
+        if (!_requests.IsEmpty)
+            _logger.LogInformation("Restored {Count} interaction requests from the database", _requests.Count);
+    }
+
+    private static HistoryRow RowOf(InteractionRequest request, string json) =>
+        new(HistoryKinds.Question, request.Id.ToString("D"), request.ExecutionId, request.RunId == Guid.Empty ? null : request.RunId.ToString("D"), null, null, new DateTimeOffset(DateTime.SpecifyKind(request.CreatedAt, DateTimeKind.Utc)), DateTimeOffset.UtcNow, json);
 
     public async ValueTask SaveRequestAsync(InteractionRequest request, CancellationToken cancellationToken = default)
     {
@@ -67,35 +128,38 @@ public sealed class InteractionStore : IInteractionRequestStore
 
         if (request.RunId != Guid.Empty && _eventBus is not null)
             PublishInteractionEvent(request.RunId, RunEventKind.interaction_created, request.Id, request.ChannelType);
+
+        // Asked to people by name: each is told where to answer it, without holding the run.
+        if (_asked is not null)
+        {
+            var title = string.IsNullOrWhiteSpace(request.Title) ? request.Query ?? string.Empty : request.Title;
+            foreach (var respondent in request.Respondents)
+            {
+                _ = Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Run("question.notice", async () =>
+                {
+                    try
+                    {
+                        await _asked.AskedAsync(respondent, request.Id, title, null, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "{Respondent}, asked question {RequestId}, was not told", respondent, request.Id);
+                    }
+                }, CancellationToken.None);
+            }
+        }
     }
+
+    private readonly Agentivity.Infrastructure.Identity.IQuestionAskedNotice? _asked;
 
     public ValueTask SaveResponseAsync(InteractionResponse response, CancellationToken cancellationToken = default)
     {
         _responses[response.RequestId] = response;
 
-        if (_waiters.TryRemove(response.RequestId, out var tcs))
-            tcs.TrySetResult(response);
-
         if (_requests.TryGetValue(response.RequestId, out var request) && request.RunId != Guid.Empty && _eventBus is not null)
             PublishInteractionEvent(request.RunId, RunEventKind.interaction_resolved, request.Id, request.ChannelType);
 
         return ValueTask.CompletedTask;
-    }
-
-    public Task<InteractionResponse> WaitForResponseAsync(Guid requestId, CancellationToken cancellationToken = default)
-    {
-        if (_responses.TryGetValue(requestId, out var existing))
-            return Task.FromResult(existing);
-
-        var tcs = _waiters.GetOrAdd(requestId, _ => new TaskCompletionSource<InteractionResponse>(TaskCreationOptions.RunContinuationsAsynchronously));
-
-        cancellationToken.Register(() =>
-        {
-            if (_waiters.TryRemove(requestId, out var pending))
-                pending.TrySetCanceled(cancellationToken);
-        });
-
-        return tcs.Task;
     }
 
     public ValueTask<InteractionRequest?> GetRequestAsync(Guid requestId, CancellationToken cancellationToken = default)
@@ -118,9 +182,6 @@ public sealed class InteractionStore : IInteractionRequestStore
     {
         var hadResponse = _responses.TryRemove(requestId, out _);
         var removed = _requests.TryRemove(requestId, out var request);
-
-        if (_waiters.TryRemove(requestId, out var tcs))
-            tcs.TrySetCanceled();
 
         DeleteRequestFile(requestId);
 
@@ -148,6 +209,11 @@ public sealed class InteractionStore : IInteractionRequestStore
     {
         try
         {
+            if (_history is not null)
+            {
+                await _history.SaveAsync(RowOf(request, JsonSerializer.Serialize(request, SerializerOptions)), cancellationToken).ConfigureAwait(false);
+                return;
+            }
             Directory.CreateDirectory(_interactionsPath);
             var filePath = GetRequestFilePath(request.Id);
             await using var stream = File.Create(filePath);
@@ -161,6 +227,23 @@ public sealed class InteractionStore : IInteractionRequestStore
 
     private void DeleteRequestFile(Guid requestId)
     {
+        if (_history is not null)
+        {
+            var history = _history;
+            _ = Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Run("question.forget", async () =>
+            {
+                try
+                {
+                    await history.DeleteAsync(HistoryKinds.Question, requestId.ToString("D")).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to delete interaction request {RequestId} from the database", requestId);
+                }
+            }, CancellationToken.None);
+            return;
+        }
+
         var filePath = GetRequestFilePath(requestId);
         if (File.Exists(filePath))
         {

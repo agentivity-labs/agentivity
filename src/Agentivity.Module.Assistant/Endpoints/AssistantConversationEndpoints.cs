@@ -13,7 +13,10 @@ namespace Agentivity.Module.Assistant.Endpoints;
 /// The conversation with the assistant, as a stream of AG-UI events.
 /// <c>POST /api/v1/assistant/messages</c> starts a new piece of work;
 /// <c>POST /api/v1/assistant/changesets/{id}/messages</c> continues one;
-/// <c>GET /api/v1/assistant/changesets/{id}/conversation</c> reads it back.
+/// <c>GET /api/v1/assistant/changesets/{id}/conversation</c> reads it back, and says when a turn is going on;
+/// <c>GET /api/v1/assistant/changesets/{id}/turn</c> follows that turn, from its start;
+/// <c>POST /api/v1/assistant/changesets/{id}/stop</c> stops it. A turn does not depend on the request that started it: closing or
+/// loading the page again only stops watching.
 /// </summary>
 public static class AssistantConversationEndpoints
 {
@@ -54,26 +57,54 @@ public static class AssistantConversationEndpoints
         )
             .WithSummary("Count and fingerprint the saved workspace");
 
-        group.MapPost("/messages", (HttpContext context, AssistantLoop loop, SendMessageRequest request, CancellationToken ct) => StreamAsync(context, loop, request, null, ct))
+        group.MapPost("/messages", (HttpContext context, AssistantTurns turns, SendMessageRequest request, CancellationToken ct) => StreamAsync(context, turns, request, null, ct))
             .WithSummary("Start a conversation with the assistant");
 
-        group.MapPost("/changesets/{id}/messages", (HttpContext context, AssistantLoop loop, string id, SendMessageRequest request, CancellationToken ct) => StreamAsync(context, loop, request, id, ct))
+        group.MapPost("/changesets/{id}/messages", (HttpContext context, AssistantTurns turns, string id, SendMessageRequest request, CancellationToken ct) => StreamAsync(context, turns, request, id, ct))
             .WithSummary("Continue the assistant conversation of a changeset");
 
         group.MapGet(
             "/changesets/{id}/conversation",
-            async (IBuilderApi api, string id, CancellationToken ct) =>
+            async (IBuilderApi api, AssistantTurns turns, string id, CancellationToken ct) =>
             {
                 var changeset = await api.GetChangesetAsync(id, ct);
-                return changeset is null ? Results.NotFound(new { error = $"No changeset '{id}'." }) : Results.Ok(new { changesetId = changeset.Id, name = changeset.Name, plan = changeset.Plan, messages = changeset.Conversation });
+                return changeset is null ? Results.NotFound(new { error = $"No changeset '{id}'." }) : Results.Ok(new { changesetId = changeset.Id, name = changeset.Name, plan = changeset.Plan, messages = changeset.Conversation, running = turns.IsRunning(changeset.Id) });
             }
         )
             .WithSummary("Read back the conversation of a changeset");
 
+        group.MapGet(
+            "/changesets/{id}/turn",
+            async (HttpContext context, IBuilderApi api, AssistantTurns turns, string id, CancellationToken ct) =>
+            {
+                // Only for someone who can read the changeset, and a turn that has ended has nothing more to say than the conversation.
+                if (await api.GetChangesetAsync(id, ct) is null || turns.Find(id) is not { } turn)
+                {
+                    context.Response.StatusCode = StatusCodes.Status204NoContent;
+                    return;
+                }
+
+                await WatchAsync(context, turn, ct);
+            }
+        )
+            .WithSummary("Follow the turn going on in a changeset, from its start");
+
+        group.MapPost(
+            "/changesets/{id}/stop",
+            async (IBuilderApi api, AssistantTurns turns, string id, CancellationToken ct) =>
+            {
+                if (await api.GetChangesetAsync(id, ct) is null)
+                    return Results.NotFound(new { error = $"No changeset '{id}'." });
+                turns.Find(id)?.Stop();
+                return Results.Ok(new { stopped = true });
+            }
+        )
+            .WithSummary("Stop the turn going on in a changeset; what was done is kept");
+
         return routes;
     }
 
-    private static async Task StreamAsync(HttpContext context, AssistantLoop loop, SendMessageRequest request, string? changesetId, CancellationToken ct)
+    private static async Task StreamAsync(HttpContext context, AssistantTurns turns, SendMessageRequest request, string? changesetId, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.Message))
         {
@@ -82,24 +113,59 @@ public static class AssistantConversationEndpoints
             return;
         }
 
+        var turn = turns.Start(new AssistantTurnRequest(request.Message, changesetId ?? request.ChangesetId, request.Context, request.AgentModelId));
+        if (turn is null)
+        {
+            context.Response.StatusCode = StatusCodes.Status409Conflict;
+            await context.Response.WriteAsJsonAsync(new { code = "turn_running", error = "The assistant is still working on this. Wait for it to finish, or stop it." }, ct);
+            return;
+        }
+
+        await WatchAsync(context, turn, ct);
+    }
+
+    internal static async Task WatchAsync(HttpContext context, AssistantTurn turn, CancellationToken ct)
+    {
         context.Response.Headers.ContentType = "text/event-stream";
         context.Response.Headers.CacheControl = "no-cache, no-store";
         context.Response.Headers.Connection = "keep-alive";
         context.Response.Headers.Append("X-Accel-Buffering", "no");
         await context.Response.StartAsync(ct);
 
+        // A model may think, or write a long answer, for minutes without an event: a proxy on the way (some cut at 100 seconds)
+        // takes a stream that says nothing for a dead one and cuts it. A comment line every few seconds says the turn goes on.
         var sink = new SseSink(context.Response);
+        using var watching = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var beating = BeatAsync(sink, watching.Token);
         try
         {
-            await loop.RunAsync(new AssistantTurnRequest(request.Message, changesetId ?? request.ChangesetId, request.Context, request.AgentModelId), sink, ct);
+            await turn.WatchAsync(sink, ct);
         }
         catch (OperationCanceledException)
         {
-            // The person closed the stream: the work done so far is kept in the changeset.
+            // The person left: the turn goes on, and can be followed again.
         }
-        catch (Exception ex)
+        finally
         {
-            await sink.EmitAsync(new RunFailed("assistant_error", ex.Message), CancellationToken.None);
+            await watching.CancelAsync();
+            await beating;
+        }
+    }
+
+    /// <summary>How often a stream with nothing to say says it is still there.</summary>
+    internal static TimeSpan Heartbeat { get; set; } = TimeSpan.FromSeconds(15);
+
+    private static async Task BeatAsync(SseSink sink, CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(Heartbeat);
+            while (await timer.WaitForNextTickAsync(ct))
+                await sink.BeatAsync(ct);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            // The stream is over, or its reader left.
         }
     }
 
@@ -129,7 +195,7 @@ public static class AssistantConversationEndpoints
                     break;
                 case ToolFinished tf:
                     await Frame("TOOL_CALL_END", new { type = "TOOL_CALL_END", toolCallId = tf.CallId, timestamp = now }, cancellationToken);
-                    await Frame("TOOL_CALL_RESULT", new { type = "TOOL_CALL_RESULT", toolCallId = tf.CallId, content = tf.Summary, ok = tf.Ok, timestamp = now }, cancellationToken);
+                    await Frame("TOOL_CALL_RESULT", new { type = "TOOL_CALL_RESULT", toolCallId = tf.CallId, content = tf.Summary, ok = tf.Ok, detail = tf.Detail, timestamp = now }, cancellationToken);
                     break;
                 case ChangesetChanged c:
                     await Frame("CUSTOM_EVENT", new { type = "CUSTOM_EVENT", name = "changeset_updated", value = c.Summary, timestamp = now }, cancellationToken);
@@ -144,15 +210,31 @@ public static class AssistantConversationEndpoints
                     await Frame("RUN_FINISHED", new { type = "RUN_FINISHED", runId = _runId, threadId = _threadId, reason = f.Reason, steps = f.Steps, tokensUsed = f.TokensUsed, cachedTokens = f.CachedTokens, timestamp = now }, cancellationToken);
                     break;
                 case RunFailed x:
-                    await Frame("RUN_ERROR", new { type = "RUN_ERROR", code = x.Code, message = x.Message, timestamp = now }, cancellationToken);
+                    await Frame("RUN_ERROR", new { type = "RUN_ERROR", code = x.Code, message = x.Message, detail = x.Detail, timestamp = now }, cancellationToken);
                     break;
             }
         }
 
-        private async ValueTask Frame(string type, object payload, CancellationToken ct)
+        // The events and the heartbeat write to the same stream: one at a time.
+        private readonly SemaphoreSlim _writing = new(1, 1);
+
+        private ValueTask Frame(string type, object payload, CancellationToken ct) => WriteAsync($"event: {type}\ndata: {JsonSerializer.Serialize(payload, Json)}\n\n", ct);
+
+        /// <summary>A comment line, which a reader of the stream passes over: only there to say the stream is alive.</summary>
+        public ValueTask BeatAsync(CancellationToken ct) => WriteAsync(": keep-alive\n\n", ct);
+
+        private async ValueTask WriteAsync(string text, CancellationToken ct)
         {
-            await response.WriteAsync($"event: {type}\ndata: {JsonSerializer.Serialize(payload, Json)}\n\n", ct);
-            await response.Body.FlushAsync(ct);
+            await _writing.WaitAsync(ct);
+            try
+            {
+                await response.WriteAsync(text, ct);
+                await response.Body.FlushAsync(ct);
+            }
+            finally
+            {
+                _writing.Release();
+            }
         }
     }
 }

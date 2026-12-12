@@ -36,7 +36,7 @@ internal sealed class StandaloneAgentToolProxy
     /// for the run (an In-Memory Vector Store), the others find — and it is saved with the run, so a resume finds it too. A
     /// workflow gives its own run state the same way.</para>
     /// </summary>
-    public static StandaloneAgentToolProxy? TryCreate(AgentEntity agent, string aiNodeId, IDictionary<string, object?> runState)
+    public static StandaloneAgentToolProxy? TryCreate(AgentEntity agent, string aiNodeId, IDictionary<string, object?> runState, Agentivity.Infrastructure.Execution.Runs.RunContext? run = null)
     {
         var connections = agent.Graph.Connections.Where(c => string.Equals(c.To, aiNodeId, StringComparison.OrdinalIgnoreCase) && AgentToolPorts.All.Any(p => string.Equals(c.ToPort, p.Port, StringComparison.OrdinalIgnoreCase)));
 
@@ -57,7 +57,7 @@ internal sealed class StandaloneAgentToolProxy
             // AI Agent Data Table Tool's "data_table" port) can resolve it via
             // ResourceResolver.TryResolveNestedToolNode — that helper requires
             // ResourceBinding.Definition, which is otherwise null on the standalone-agent path.
-            var binding = new ResourceBinding(conn.From, conn.FromPort, node, resourceType, runState, agent.Graph);
+            var binding = new ResourceBinding(conn.From, conn.FromPort, node, resourceType, runState, agent.Graph, run);
             bridges.Add((new InProcessMcpToolBridge(tool, binding), binding));
         }
 

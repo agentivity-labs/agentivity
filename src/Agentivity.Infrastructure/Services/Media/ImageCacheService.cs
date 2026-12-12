@@ -1,7 +1,9 @@
 using Agentivity.Domain.Arguments;
 using Agentivity.Infrastructure.Arguments;
 using Agentivity.Infrastructure.Core;
+using Agentivity.Infrastructure.Identity;
 using Agentivity.Infrastructure.Options;
+using Agentivity.Infrastructure.Storage.Files;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -13,27 +15,24 @@ namespace Agentivity.Infrastructure.Workflow.Services.Media;
 /// </summary>
 public sealed class ImageCacheService
 {
-    private readonly string _cacheDirectory;
+    private const string Area = FileAreas.Images;
+    private readonly IFileStore _files;
     private readonly ImageCacheOptions _options;
     private readonly HttpClient _httpClient;
     private readonly IMediaResourceUrlResolver _urlResolver;
     private readonly ILogger<ImageCacheService> _logger;
+    private readonly IEdition? _edition;
 
-    public ImageCacheService(IOptions<ImageCacheOptions> options, HttpClient httpClient, IMediaResourceUrlResolver urlResolver, ILogger<ImageCacheService> logger)
+    public ImageCacheService(IOptions<ImageCacheOptions> options, HttpClient httpClient, IMediaResourceUrlResolver urlResolver, ILogger<ImageCacheService> logger, IEdition? edition = null, IFileStore? files = null)
     {
+        _edition = edition;
         _options = options?.Value ?? new ImageCacheOptions();
-        _cacheDirectory = PathResolver.Resolve(_options.Directory);
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _urlResolver = urlResolver ?? throw new ArgumentNullException(nameof(urlResolver));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
-        Directory.CreateDirectory(_cacheDirectory);
+        _files = files ?? new DiskFileStore(new Dictionary<string, string> { [Area] = PathResolver.Resolve(_options.Directory) });
     }
-
-    /// <summary>
-    /// Gets the cache directory path.
-    /// </summary>
-    public string CacheDirectory => _cacheDirectory;
 
     /// <summary>
     /// Stores an image from a URL into the cache.
@@ -49,15 +48,11 @@ public sealed class ImageCacheService
         var contentType = response.Content.Headers.ContentType?.MediaType ?? "image/png";
         var extension = GetExtensionFromMimeType(contentType);
         var fileName = $"{id}{extension}";
-        var localPath = Path.Combine(_cacheDirectory, fileName);
+        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        await _files.WriteAsync(Area, fileName, bytes, contentType, cancellationToken).ConfigureAwait(false);
+        var localPath = _files.LocalPathOf(Area, fileName);
 
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        await using var fileStream = File.Create(localPath);
-        await stream.CopyToAsync(fileStream, cancellationToken).ConfigureAwait(false);
-
-        var fileInfo = new FileInfo(localPath);
-
-        _logger.LogDebug("Image cached from URL: {FileName} ({Size} bytes)", fileName, fileInfo.Length);
+        _logger.LogDebug("Image cached from URL: {FileName} ({Size} bytes)", fileName, bytes.Length);
 
         return new ImageRef
         {
@@ -66,7 +61,7 @@ public sealed class ImageCacheService
             LocalPath = localPath,
             FileName = fileName,
             MimeType = contentType,
-            FileSizeBytes = fileInfo.Length,
+            FileSizeBytes = bytes.Length,
             DesiredSize = desiredSize,
             CachedAt = DateTimeOffset.UtcNow,
         };
@@ -85,12 +80,11 @@ public sealed class ImageCacheService
         var id = Guid.NewGuid().ToString("N");
         var extension = GetExtensionFromMimeType(mimeType);
         var fileName = $"{id}{extension}";
-        var localPath = Path.Combine(_cacheDirectory, fileName);
-
         var bytes = Convert.FromBase64String(base64Data);
 
-        // Write file without cancellation token - file write is fast and should complete
-        await File.WriteAllBytesAsync(localPath, bytes).ConfigureAwait(false);
+        // Written without the cancellation token: the write is short and should complete.
+        await _files.WriteAsync(Area, fileName, bytes, mimeType, CancellationToken.None).ConfigureAwait(false);
+        var localPath = _files.LocalPathOf(Area, fileName);
 
         _logger.LogDebug("Image cached from base64: {FileName} ({Size} bytes)", fileName, bytes.Length);
 
@@ -127,15 +121,15 @@ public sealed class ImageCacheService
         var id = Guid.NewGuid().ToString("N");
         var extension = Path.GetExtension(sourcePath);
         var fileName = $"{id}{extension}";
-        var localPath = Path.Combine(_cacheDirectory, fileName);
+        long size;
+        await using (var source = File.OpenRead(sourcePath))
+        {
+            size = source.Length;
+            await _files.WriteAsync(Area, fileName, source, GuessMimeType(extension), cancellationToken).ConfigureAwait(false);
+        }
+        var localPath = _files.LocalPathOf(Area, fileName);
 
-        await using var source = File.OpenRead(sourcePath);
-        await using var dest = File.Create(localPath);
-        await source.CopyToAsync(dest, cancellationToken).ConfigureAwait(false);
-
-        var fileInfo = new FileInfo(localPath);
-
-        _logger.LogDebug("Image cached from file: {FileName} ({Size} bytes)", fileName, fileInfo.Length);
+        _logger.LogDebug("Image cached from file: {FileName} ({Size} bytes)", fileName, size);
 
         return new ImageRef
         {
@@ -144,7 +138,7 @@ public sealed class ImageCacheService
             LocalPath = localPath,
             FileName = fileName,
             MimeType = GuessMimeType(extension),
-            FileSizeBytes = fileInfo.Length,
+            FileSizeBytes = size,
             DesiredSize = desiredSize,
             CachedAt = DateTimeOffset.UtcNow,
         };
@@ -158,9 +152,8 @@ public sealed class ImageCacheService
         var id = Guid.NewGuid().ToString("N");
         var extension = GetExtensionFromMimeType(mimeType);
         var fileName = $"{id}{extension}";
-        var localPath = Path.Combine(_cacheDirectory, fileName);
-
-        await File.WriteAllBytesAsync(localPath, bytes, cancellationToken).ConfigureAwait(false);
+        await _files.WriteAsync(Area, fileName, bytes, mimeType, cancellationToken).ConfigureAwait(false);
+        var localPath = _files.LocalPathOf(Area, fileName);
 
         _logger.LogDebug("Image cached from bytes: {FileName} ({Size} bytes)", fileName, bytes.Length);
 
@@ -177,119 +170,85 @@ public sealed class ImageCacheService
         };
     }
 
-    /// <summary>
-    /// Gets the full path for a cached image by ID.
-    /// </summary>
-    public string? GetCachedImagePath(string imageId)
+    /// <summary>The file of <paramref name="id"/> in the store (its name carries its extension), or null.</summary>
+    public async ValueTask<StoredFile?> FindAsync(string id, CancellationToken cancellationToken = default) =>
+        IsId(id) ? await _files.FindByIdAsync(Area, id, cancellationToken: cancellationToken).ConfigureAwait(false) : null;
+
+    /// <summary>The bytes of <paramref name="id"/>, or null when it is not (or no longer) kept.</summary>
+    public async ValueTask<byte[]?> ReadBytesAsync(string id, CancellationToken cancellationToken = default) =>
+        await FindAsync(id, cancellationToken).ConfigureAwait(false) is { } file ? await _files.ReadAllBytesAsync(Area, file.Name, cancellationToken).ConfigureAwait(false) : null;
+
+    /// <summary>The content of <paramref name="id"/> to read, with its name; null when it is not kept.</summary>
+    public async ValueTask<(Stream Content, string Name, string? LocalPath)?> OpenAsync(string id, CancellationToken cancellationToken = default)
     {
-        var files = Directory.GetFiles(_cacheDirectory, $"{imageId}.*");
-        return files.Length > 0 ? files[0] : null;
+        if (await FindAsync(id, cancellationToken).ConfigureAwait(false) is not { } file || await _files.OpenReadAsync(Area, file.Name, cancellationToken).ConfigureAwait(false) is not { } content)
+            return null;
+        return (content, file.Name, _files.LocalPathOf(Area, file.Name));
     }
 
-    /// <summary>
-    /// Checks if an image exists in the cache.
-    /// </summary>
-    public bool Exists(string imageId)
+    public async ValueTask<bool> DeleteAsync(string id, CancellationToken cancellationToken = default)
     {
-        return GetCachedImagePath(imageId) != null;
-    }
-
-    /// <summary>
-    /// Deletes an image from the cache.
-    /// </summary>
-    public bool Delete(string imageId)
-    {
-        var path = GetCachedImagePath(imageId);
-        if (path == null || !File.Exists(path))
-        {
+        if (await FindAsync(id, cancellationToken).ConfigureAwait(false) is not { } file)
             return false;
-        }
-
         try
         {
-            File.Delete(path);
-            _logger.LogDebug("Deleted cached image: {ImageId}", imageId);
-            return true;
+            return await _files.DeleteAsync(Area, file.Name, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to delete cached image: {ImageId}", imageId);
+            _logger.LogWarning(ex, "Failed to delete cached file: {Id}", id);
             return false;
         }
     }
 
-    /// <summary>
-    /// Cleans up expired images from the cache.
-    /// </summary>
-    public ValueTask<int> CleanupExpiredAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<int> CleanupExpiredAsync(CancellationToken cancellationToken = default)
     {
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-_options.RetentionDays);
-        var files = Directory.GetFiles(_cacheDirectory);
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-(_edition?.Limit(EditionLimits.HistoryDays) ?? _options.RetentionDays));
         var deletedCount = 0;
-
-        foreach (var file in files)
+        foreach (var file in await _files.ListAsync(Area, cancellationToken: cancellationToken).ConfigureAwait(false))
         {
             if (cancellationToken.IsCancellationRequested)
-            {
                 break;
-            }
-
-            var fileInfo = new FileInfo(file);
-            if (fileInfo.LastWriteTimeUtc < cutoff.UtcDateTime)
+            if (file.ModifiedAt >= cutoff)
+                continue;
+            try
             {
-                try
-                {
-                    File.Delete(file);
+                if (await _files.DeleteAsync(Area, file.Name, cancellationToken).ConfigureAwait(false))
                     deletedCount++;
-                    _logger.LogDebug("Deleted expired cache file: {FileName}", fileInfo.Name);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to delete cache file: {FileName}", fileInfo.Name);
-                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to delete expired cache file: {FileName}", file.Name);
             }
         }
-
         if (deletedCount > 0)
-        {
-            _logger.LogInformation("Cleaned up {Count} expired images from cache", deletedCount);
-        }
-
-        return ValueTask.FromResult(deletedCount);
+            _logger.LogInformation("Cleaned up {Count} expired {Area} files from cache", deletedCount, Area);
+        return deletedCount;
     }
 
-    /// <summary>
-    /// Gets cache statistics.
-    /// </summary>
-    public (int FileCount, long TotalSizeBytes) GetCacheStats()
+    public async ValueTask<(int FileCount, long TotalSizeBytes)> GetCacheStatsAsync(CancellationToken cancellationToken = default)
     {
-        var files = Directory.GetFiles(_cacheDirectory);
-        var totalSize = 0L;
-
-        foreach (var file in files)
-        {
-            var fileInfo = new FileInfo(file);
-            totalSize += fileInfo.Length;
-        }
-
-        return (files.Length, totalSize);
+        var files = await _files.ListAsync(Area, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return (files.Count, files.Sum(f => f.Size));
     }
+
+    // An id is a name of the area without its extension: never a path.
+    private static bool IsId(string? id) => !string.IsNullOrWhiteSpace(id) && id.IndexOfAny(['/', '\\', '.', '*', '?']) < 0;
 
     /// <summary>
     /// Gets or creates a placeholder image for the specified size.
     /// Placeholder images are reused across requests with the same size.
     /// </summary>
-    public ImageRef GetOrCreatePlaceholder(string size)
+    public async ValueTask<ImageRef> GetOrCreatePlaceholderAsync(string size, CancellationToken cancellationToken = default)
     {
         var normalizedSize = NormalizePlaceholderSize(size);
         var placeholderId = $"placeholder_{normalizedSize}";
         var fileName = $"{placeholderId}.png";
-        var placeholderPath = Path.Combine(_cacheDirectory, fileName);
+        var placeholderPath = _files.LocalPathOf(Area, fileName);
 
         // Check if placeholder already exists
-        if (File.Exists(placeholderPath))
+        if (await _files.FindAsync(Area, fileName, cancellationToken).ConfigureAwait(false) is { } existing)
         {
-            var existingFileInfo = new FileInfo(placeholderPath);
             return new ImageRef
             {
                 Id = placeholderId,
@@ -297,7 +256,7 @@ public sealed class ImageCacheService
                 LocalPath = placeholderPath,
                 FileName = fileName,
                 MimeType = "image/png",
-                FileSizeBytes = existingFileInfo.Length,
+                FileSizeBytes = existing.Size,
                 DesiredSize = size,
                 CachedAt = DateTimeOffset.UtcNow,
             };
@@ -307,7 +266,7 @@ public sealed class ImageCacheService
         var (width, height) = ParseSizeDimensions(normalizedSize);
         var data = GeneratePlaceholderPng(width, height);
 
-        File.WriteAllBytes(placeholderPath, data);
+        await _files.WriteAsync(Area, fileName, data, "image/png", cancellationToken).ConfigureAwait(false);
 
         _logger.LogDebug("Created placeholder image: {FileName} ({Width}x{Height})", fileName, width, height);
 

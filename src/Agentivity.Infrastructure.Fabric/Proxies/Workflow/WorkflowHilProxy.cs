@@ -115,7 +115,8 @@ public sealed class WorkflowHilProxy : IAgentHilProxy
         await EmitHumanInterventionCompletedAsync(pendingReview, response, cancellationToken).ConfigureAwait(false);
         HumanLoopConversationContextHelper.RemovePendingHumanReviewArtifacts(messages, pendingReview);
 
-        return HumanLoopHelper.ResumeAskHumanReview(pendingReview, response);
+        var given = await HumanLoopHelper.PrepareAnswerValuesAsync(response, cancellationToken).ConfigureAwait(false);
+        return HumanLoopHelper.ResumeAskHumanReview(pendingReview, response, given);
     }
 
     // ── HIL suspend ──────────────────────────────────────────────────────────

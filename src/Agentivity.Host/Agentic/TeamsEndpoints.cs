@@ -38,6 +38,20 @@ internal static class TeamsEndpoints
         MapTeamCrud(group);
         MapTeamRuns(endpoints);
 
+        endpoints.MapV1()
+            .MapGet(
+                "/agentic/organization",
+                async ([FromServices] IAgenticRepository repo, [FromServices] Agentivity.Infrastructure.Repository.Entities.IEntityRepository<Agentivity.Infrastructure.Workflows.WorkflowEntity> workflows, CancellationToken ct) =>
+                {
+                    // Every space the person sees, as the monitoring reads it: the Studio keeps to one with its own picker.
+                    using (Agentivity.Infrastructure.Identity.SpaceScope.As(Agentivity.Infrastructure.Identity.SpaceScope.Access, Agentivity.Infrastructure.Identity.SpaceScope.CurrentSpaceId))
+                        return Results.Ok(new { roots = await new TeamTree(repo, workflows).OrganizationAsync(ct).ConfigureAwait(false) });
+                }
+            )
+            .WithTags("Teams")
+            .WithName("GetOrganization")
+            .WithSummary("The whole organisation: each team, workflow and agent nothing else holds, with all it holds at every level");
+
         return endpoints;
     }
 
@@ -66,6 +80,14 @@ internal static class TeamsEndpoints
             )
             .WithName("GetTeam")
             .WithSummary("Get a team by ID");
+
+        g.MapGet(
+                "/{teamId}/tree",
+                async (string teamId, [FromServices] IAgenticRepository repo, [FromServices] Agentivity.Infrastructure.Repository.Entities.IEntityRepository<Agentivity.Infrastructure.Workflows.WorkflowEntity> workflows, CancellationToken ct) =>
+                    await new TeamTree(repo, workflows).BuildAsync(teamId, ct).ConfigureAwait(false) is { } tree ? Results.Ok(tree) : Results.NotFound(new { error = $"Team '{teamId}' not found." })
+            )
+            .WithName("GetTeamTree")
+            .WithSummary("A team at every level: its sub-teams, members, workflows and their steps");
 
         g.MapPost(
                 "",

@@ -48,6 +48,8 @@ internal static class RunEventMapper
                         threadId = (string?)null,
                         executionId = @event.ExecutionId,
                         outcome = "success",
+                        // The job is finished, not only the turn: a chat offers to go on, close or start another.
+                        jobFinished = ExtractBool(@event.Payload, "jobFinished"),
                         timestamp = ToUnixMs(@event.OccurredAtUtc),
                     }
                 ),
@@ -100,6 +102,7 @@ internal static class RunEventMapper
                         memberEntityId = ExtractString(@event.Payload, "memberEntityId"),
                         memberEntityKind = ExtractString(@event.Payload, "memberEntityKind"),
                         displayName = ExtractString(@event.Payload, "displayName"),
+                        activity = ExtractString(@event.Payload, "activity"),
                     }
                 ),
             ],
@@ -429,6 +432,22 @@ internal static class RunEventMapper
     private static string? ExtractStepName(RunEvent @event) => ExtractString(@event.Payload, "stepName") ?? ExtractString(@event.Payload, "nodeName") ?? ExtractString(@event.Payload, "nodeId") ?? @event.EventName;
 
     private static string? ExtractMessage(object? payload) => ExtractString(payload, "message") ?? ExtractString(payload, "error");
+
+    private static bool ExtractBool(object? payload, string key)
+    {
+        if (payload is null)
+            return false;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(payload, _json));
+            return doc.RootElement.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.True;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private static string? ExtractString(object? payload, string key)
     {

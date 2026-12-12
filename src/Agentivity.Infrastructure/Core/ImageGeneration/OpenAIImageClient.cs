@@ -10,8 +10,9 @@ using Microsoft.Extensions.Options;
 namespace Agentivity.Infrastructure.Core.ImageGeneration;
 
 /// <summary>
-/// OpenAI DALL-E image generation client.
-/// Uses Credentials system for API key authentication.
+/// Image generation through the OpenAI images API, at OpenAI or at any provider that speaks it (Recraft, a gateway): the
+/// connection says where to ask and with which key. OpenAI's own settings (quality, format, moderation) go to OpenAI only, and an
+/// answer is read as images in base64 or as addresses to fetch.
 /// </summary>
 public sealed class OpenAIImageClient : IImageGenerationClient
 {
@@ -45,29 +46,34 @@ public sealed class OpenAIImageClient : IImageGenerationClient
         if (!string.IsNullOrWhiteSpace(request.CredentialsId))
         {
             var credentials = await _credentialsService.GetByIdAsync(request.CredentialsId, cancellationToken);
-            if (credentials != null)
+            // A connection named that is not there says so: drawing nothing, or with the server's key, would look like it worked.
+            if (credentials is null)
+                return ImageGenerationResult.Fail($"The connection '{request.CredentialsId}' of the image model step does not exist in this workspace: choose one of yours on that step.");
+
+            apiKey = credentials.GetField("api_key");
+            if (credentials.GetField("base_url")?.Trim().TrimEnd('/') is { Length: > 0 } baseUrl)
             {
-                apiKey = credentials.GetField("api_key");
-                if (credentials.GetField("base_url")?.Trim().TrimEnd('/') is { Length: > 0 } baseUrl)
-                {
-                    endpoint = baseUrl + "/images/generations";
-                }
-
-                _logger.LogDebug("Using API key from credentials: {CredentialsId}", request.CredentialsId);
+                endpoint = baseUrl + "/images/generations";
             }
-        }
+            else if (credentials.TemplateId == "recraft")
+            {
+                endpoint = "https://external.api.recraft.ai/v1/images/generations";
+            }
 
-        // Fallback to OpenAIImageOptions if no credentials
-        if (string.IsNullOrWhiteSpace(apiKey))
+            _logger.LogDebug("Using API key from credentials: {CredentialsId}", request.CredentialsId);
+        }
+        else
         {
+            // No connection chosen: the server's own key, when it has one.
             apiKey = _options.ApiKey;
-            endpoint = _options.Endpoint;
         }
 
         if (string.IsNullOrWhiteSpace(apiKey))
         {
-            _logger.LogWarning("No OpenAI API key configured, returning placeholder image");
-            return GeneratePlaceholder(request);
+            _logger.LogWarning("No API key for image generation");
+            return ImageGenerationResult.Fail(string.IsNullOrWhiteSpace(request.CredentialsId)
+                ? "No connection is chosen on the image model step: choose one with an API key."
+                : "The connection of the image model step has no API key: add it to the connection.");
         }
 
         // Check if already cancelled before starting
@@ -78,6 +84,8 @@ public sealed class OpenAIImageClient : IImageGenerationClient
         }
 
         var stopwatch = Stopwatch.StartNew();
+        var provider = ProviderOf(endpoint);
+        var atOpenAI = provider == "OpenAI";
 
         // Create a timeout-based CancellationTokenSource linked to the incoming token
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -89,25 +97,41 @@ public sealed class OpenAIImageClient : IImageGenerationClient
 
             var payload = new Dictionary<string, object>
             {
-                ["model"] = ModelOf(request.Model),
                 ["prompt"] = WithStyle(request.Prompt, request.Style),
                 ["n"] = Math.Clamp(request.Count, 1, 10),
-                ["size"] = MapSize(request.Size),
-                ["quality"] = MapQuality(request.Quality),
-                ["output_format"] = "webp",
-                ["moderation"] = "low",
             };
+            // Recraft draws its own sizes: a shape it knows ("3:2"), or none, for one read from the description.
+            if (provider != "Recraft")
+                payload["size"] = MapSize(request.Size);
+            else if (RecraftSizeOf(request.Size) is { } recraftSize)
+                payload["size"] = recraftSize;
+            if (atOpenAI)
+            {
+                payload["model"] = ModelOf(request.Model);
+                payload["quality"] = MapQuality(request.Quality);
+                payload["output_format"] = "webp";
+                payload["moderation"] = "low";
+            }
+            else if (request.Model?.Trim() is { Length: > 0 } model)
+            {
+                // Another provider has models of its own: the one named is sent as it is, none leaves its own default.
+                payload["model"] = model;
+            }
+
             if (!string.IsNullOrWhiteSpace(request.Background))
             {
                 payload["background"] = request.Background;
             }
 
-            if (request.OutputCompression is { } compression)
+            if (atOpenAI && request.OutputCompression is { } compression)
             {
                 payload["output_compression"] = Math.Clamp(compression, 0, 100);
             }
 
-            var jsonPayload = JsonSerializer.Serialize(payload, JsonOptions);
+            foreach (var (name, value) in request.ExtraParameters ?? new Dictionary<string, JsonElement>())
+                payload[name] = value;
+
+            var jsonPayload = JsonSerializer.Serialize(payload);
             _logger.LogDebug("OpenAI request payload: {Payload}", jsonPayload);
 
             var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
@@ -131,35 +155,43 @@ public sealed class OpenAIImageClient : IImageGenerationClient
 
                 // Extract error message from response body if possible
                 var errorMessage = ExtractErrorMessage(responseBody);
-                return ImageGenerationResult.Fail($"OpenAI API error: {response.StatusCode} - {errorMessage}");
+                return ImageGenerationResult.Fail($"{provider} API error: {response.StatusCode} - {errorMessage}");
             }
 
             var result = JsonSerializer.Deserialize<OpenAIImageResponse>(responseBody, JsonOptions);
             if (result?.Data is null || result.Data.Count == 0)
             {
-                return ImageGenerationResult.Fail("No images returned from OpenAI");
+                return ImageGenerationResult.Fail($"No images returned from {provider}");
             }
 
             var images = new List<GeneratedImage>();
             foreach (var item in result.Data)
             {
-                if (string.IsNullOrWhiteSpace(item.B64Json))
+                if (!string.IsNullOrWhiteSpace(item.B64Json))
                 {
-                    continue;
+                    var bytes = Convert.FromBase64String(item.B64Json);
+                    images.Add(new GeneratedImage { Data = bytes, MimeType = MimeTypeOf(bytes, atOpenAI ? "image/webp" : "image/png"), RevisedPrompt = item.RevisedPrompt });
                 }
-
-                var bytes = Convert.FromBase64String(item.B64Json);
-                images.Add(
-                    new GeneratedImage
+                else if (Uri.TryCreate(item.Url, UriKind.Absolute, out var address) && (address.Scheme == Uri.UriSchemeHttps || address.Scheme == Uri.UriSchemeHttp))
+                {
+                    // A provider that answers with an address (Recraft does): the image is fetched now, the address does not last.
+                    using var fetched = await _httpClient.GetAsync(address, timeoutCts.Token).ConfigureAwait(false);
+                    if (!fetched.IsSuccessStatusCode)
                     {
-                        Data = bytes,
-                        MimeType = "image/webp",
-                        RevisedPrompt = item.RevisedPrompt,
+                        return ImageGenerationResult.Fail($"{provider} gave an image that could not be fetched: {fetched.StatusCode}");
                     }
-                );
+
+                    var bytes = await fetched.Content.ReadAsByteArrayAsync(timeoutCts.Token).ConfigureAwait(false);
+                    images.Add(new GeneratedImage { Data = bytes, MimeType = MimeTypeOf(bytes, fetched.Content.Headers.ContentType?.MediaType ?? "image/png"), RevisedPrompt = item.RevisedPrompt });
+                }
             }
 
-            _logger.LogInformation("Generated {Count} image(s) with OpenAI in {ElapsedMs}ms", images.Count, stopwatch.ElapsedMilliseconds);
+            if (images.Count == 0)
+            {
+                return ImageGenerationResult.Fail($"{provider} answered with no image it could read");
+            }
+
+            _logger.LogInformation("Generated {Count} image(s) with {Provider} in {ElapsedMs}ms", images.Count, provider, stopwatch.ElapsedMilliseconds);
 
             return ImageGenerationResult.Ok(images);
         }
@@ -189,26 +221,43 @@ public sealed class OpenAIImageClient : IImageGenerationClient
         }
     }
 
-    private ImageGenerationResult GeneratePlaceholder(ImageGenerationRequest request)
+    // Who answers, for what it is told and what a failure says: OpenAI itself, or the host of an OpenAI-compatible provider.
+    private static string ProviderOf(string endpoint)
     {
-        // 1x1 transparent PNG placeholder
-        var placeholderBytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==");
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri))
+            return "OpenAI";
+        if (uri.Host.EndsWith("openai.com", StringComparison.OrdinalIgnoreCase))
+            return "OpenAI";
+        return uri.Host.EndsWith("recraft.ai", StringComparison.OrdinalIgnoreCase) ? "Recraft" : uri.Host;
+    }
 
-        var images = new List<GeneratedImage>();
-        for (int i = 0; i < request.Count; i++)
-        {
-            images.Add(
-                new GeneratedImage
-                {
-                    Data = placeholderBytes,
-                    MimeType = "image/png",
-                    RevisedPrompt = request.Prompt,
-                    Metadata = new Dictionary<string, object?> { ["placeholder"] = true },
-                }
-            );
-        }
+    // What the bytes are, read from their first bytes: a provider's word for it, or the default, otherwise.
+    private static string MimeTypeOf(byte[] bytes, string fallback)
+    {
+        if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            return "image/png";
+        if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            return "image/jpeg";
+        if (bytes.Length >= 12 && Encoding.ASCII.GetString(bytes, 0, 4) == "RIFF" && Encoding.ASCII.GetString(bytes, 8, 4) == "WEBP")
+            return "image/webp";
+        if (bytes.Length >= 4 && Encoding.ASCII.GetString(bytes, 0, 4) == "GIF8")
+            return "image/gif";
+        var head = Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 256)).TrimStart();
+        if (head.StartsWith("<svg", StringComparison.OrdinalIgnoreCase) || (head.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) && head.Contains("<svg", StringComparison.OrdinalIgnoreCase)))
+            return "image/svg+xml";
+        return fallback.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ? fallback : "image/png";
+    }
 
-        return ImageGenerationResult.Ok(images, new Dictionary<string, object?> { ["provider"] = "placeholder", ["reason"] = "No API key configured" });
+    private static string? RecraftSizeOf(string? size)
+    {
+        var value = size?.Trim().ToLowerInvariant() ?? string.Empty;
+        if (System.Text.RegularExpressions.Regex.IsMatch(value, @"^\d{1,2}:\d{1,2}$") || System.Text.RegularExpressions.Regex.IsMatch(value, @"^\d{2,5}x\d{2,5}$"))
+            return value;
+        if (value.StartsWith("landscape", StringComparison.Ordinal) || value == "wide")
+            return "3:2";
+        if (value.StartsWith("portrait", StringComparison.Ordinal))
+            return "2:3";
+        return value.StartsWith("square", StringComparison.Ordinal) ? "1:1" : null;
     }
 
     private static string MapSize(string size)
@@ -231,6 +280,8 @@ public sealed class OpenAIImageClient : IImageGenerationClient
             "1536x1024" => sLandscape,
             "1024x1536" => sPortrait,
             "auto" => "auto",
+            // A size the provider names itself (Recraft draws 1365x1024, 1024x1820…) is sent as it is.
+            _ when System.Text.RegularExpressions.Regex.IsMatch(value, @"^\d{2,5}x\d{2,5}$") => value,
             _ => s1024,
         };
     }
@@ -287,6 +338,7 @@ public sealed class OpenAIImageClient : IImageGenerationClient
     private sealed class OpenAIImageData
     {
         public string? B64Json { get; set; }
+        public string? Url { get; set; }
         public string? RevisedPrompt { get; set; }
     }
 }

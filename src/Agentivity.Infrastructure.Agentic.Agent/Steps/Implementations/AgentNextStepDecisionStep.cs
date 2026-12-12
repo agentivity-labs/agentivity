@@ -40,12 +40,15 @@ public sealed class AgentNextStepDecisionStep : AgentStep<LlmConversationRespons
     /// </summary>
     public override bool ShouldRun(AgentStepContext context)
     {
-        if (context.TurnResponse is not { } response || string.IsNullOrWhiteSpace(response.Content))
+        if (context.TurnResponse is not { } response)
             return false;
 
-        return context.AfterDeliveredSends
-            ? response.ToolCalls.Count > 0 && response.ToolCalls.All(tc => IsSendOnlyHumanLoopCall(tc, context.Config))
-            : response.ToolCalls.Count == 0;
+        // After sends, a turn with nothing more to say owes its decision as well: what happens next, the end of a job included, is
+        // said here or nowhere.
+        if (context.AfterDeliveredSends)
+            return response.ToolCalls.Count > 0 && response.ToolCalls.All(tc => IsSendOnlyHumanLoopCall(tc, context.Config));
+
+        return response.ToolCalls.Count == 0 && (!string.IsNullOrWhiteSpace(response.Content) || context.State.DeliveredLiveContent);
     }
 
     private static bool IsSendOnlyHumanLoopCall(LlmToolCall toolCall, AgentConfig config)
@@ -73,9 +76,11 @@ public sealed class AgentNextStepDecisionStep : AgentStep<LlmConversationRespons
     public override IReadOnlyList<JsonObject>? ResolveTools(AgentStepContext context) =>
         context.Config.TurnConclusionTool is { } tool ? [(context.AfterDeliveredSends ? tool.WithoutContentDependentActions() : tool).Definition] : null;
 
-    // No token limit: its whole output is one tool call, and a call cut off by a limit is an error.
+    // No token limit: its whole output is one tool call, and a call cut off by a limit is an error. It ends the turn and offers
+    // only its own tool, so nothing reads its conversation back from the cache; the same member's next decision reads its
+    // instructions back.
     public override LlmConversationOptions BuildOptions(AgentStepContext context) =>
-        new(Temperature: context.Config.Temperature, ToolChoiceMode: LlmToolChoiceMode.Required, AllowParallelToolCalls: false);
+        new(Temperature: context.Config.Temperature, ToolChoiceMode: LlmToolChoiceMode.Required, AllowParallelToolCalls: false, PromptCache: LlmPromptCacheMode.InstructionsOnly);
 
     public override ValueTask<LlmConversationResponse> ApplyAsync(LlmConversationResponse response, AgentStepContext context, CancellationToken cancellationToken)
     {

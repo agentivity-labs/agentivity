@@ -24,7 +24,36 @@ public sealed record InteractionRequest
     public IReadOnlyList<InteractionField> Fields { get; init; } = [];
     public IReadOnlyDictionary<string, object?> Metadata { get; init; } = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
     public TimeSpan? Timeout { get; init; }
+    /// <summary>Who answers it: one or several people of the workspace (email or name), separated by commas; empty when no one is named.</summary>
     public string? Respondent { get; init; }
+
+    /// <summary>
+    /// What it asks, in a line a person reads (an e-mail's title, a list): its own title, the card's or the form's; else, when its title
+    /// is the platform's ("Human interaction", the default of a channel), the first line of what it says.
+    /// </summary>
+    public string Headline
+    {
+        get
+        {
+            var platform = string.IsNullOrWhiteSpace(Title)
+                || string.Equals(Title, "Human interaction", StringComparison.OrdinalIgnoreCase)
+                || (Metadata.TryGetValue("human_review.internal_title", out var internalTitle) && internalTitle?.ToString() == Title);
+            var line = platform ? FirstLine(Message) ?? FirstLine(Query) ?? FirstLine(Description) : Title.Trim();
+            if (string.IsNullOrWhiteSpace(line))
+                return "A question";
+            return line.Length <= 120 ? line : line[..119].TrimEnd() + "…";
+        }
+    }
+
+    private static string? FirstLine(string? text) =>
+        text?.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(l => l.TrimStart('#', '*', '-', ' ').Trim()).FirstOrDefault(l => l.Length > 0);
+
+    /// <summary>The people it is asked to, one by one (<see cref="Respondent"/> split): only they answer it, the first answer wins.</summary>
+    public IReadOnlyList<string> Respondents => SplitRespondents(Respondent);
+
+    /// <summary>Several people written as one value: separated by commas, semicolons or lines.</summary>
+    public static IReadOnlyList<string> SplitRespondents(string? written) =>
+        string.IsNullOrWhiteSpace(written) ? [] : [.. written.Split([',', ';', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase)];
 
     /// <summary>
     /// Execution (session) identifier propagated from <c>RunContext.ExecutionId</c>.
@@ -104,4 +133,13 @@ public enum InteractionFieldType
     Choice,
     Date,
     File,
+
+    /// <summary>A photo or a picture (an image).</summary>
+    Image,
+
+    /// <summary>Several photos or pictures.</summary>
+    Images,
+
+    /// <summary>Several files.</summary>
+    Files,
 }

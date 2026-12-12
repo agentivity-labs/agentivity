@@ -138,7 +138,9 @@ public sealed class ChatService(IInteractionThreadStore threadStore, IInteractio
             ConversationId = thread.Id.ToString(),
             Channel = question.ChannelType,
             RespondedBy = said.AuthorName ?? said.AuthorId,
-            Data = said.Data,
+            // The values given with their types; the steps that read an answer by field name find each one there too.
+            Values = said.Values is { Count: > 0 } values ? values : null,
+            Data = said.Values is { Count: > 0 } given ? InteractionAnswers.DataOf(given) : said.Data,
             Metadata = new Dictionary<string, object?>(question.Metadata, StringComparer.OrdinalIgnoreCase),
             Messages = [new InteractionMessage { MessageId = message.Id.ToString(), ThreadId = thread.Id.ToString(), ConversationId = thread.Id.ToString(), AuthorId = said.AuthorId, AuthorName = said.AuthorName, Text = message.Text, CreatedAt = message.CreatedAt }],
         };
@@ -156,6 +158,9 @@ public sealed class ChatService(IInteractionThreadStore threadStore, IInteractio
         return thread;
     }
 
+    /// <summary>The values given with a message (an answer to a form, a widget), with their types, in its metadata.</summary>
+    public const string ValuesKey = "interaction.values";
+
     private static Dictionary<string, object?> CreateChatMessageMetadata(ChatMessageRequest request)
     {
         var metadata = request.Metadata is null ? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) : new Dictionary<string, object?>(request.Metadata, StringComparer.OrdinalIgnoreCase);
@@ -165,6 +170,10 @@ public sealed class ChatService(IInteractionThreadStore threadStore, IInteractio
 
         if (!string.IsNullOrWhiteSpace(request.Outcome))
             metadata["interaction.outcome"] = request.Outcome;
+
+        // The values of an answer stay with its message: the conversation shows them as they are (a photo as a photo).
+        if (request.Values is { Count: > 0 } values)
+            metadata[ValuesKey] = values;
 
         return metadata;
     }
@@ -211,7 +220,8 @@ public sealed class ChatService(IInteractionThreadStore threadStore, IInteractio
 
 public sealed record ChatCreateThreadRequest(Guid RunId, string Title, bool SetAsDefault = false, string? ExecutionId = null);
 
-public sealed record ChatMessageRequest(string Text, string? AuthorType, string? AuthorId, string? AuthorName, Dictionary<string, object?>? Metadata, Guid? InteractionRequestId = null, string? Outcome = null, Dictionary<string, object?>? Data = null);
+/// <param name="Values">The values a person gives with their types (a photo, a number…), as a form or a widget answers: given as they are, never read back from <see cref="Text"/>, which only says them.</param>
+public sealed record ChatMessageRequest(string Text, string? AuthorType, string? AuthorId, string? AuthorName, Dictionary<string, object?>? Metadata, Guid? InteractionRequestId = null, string? Outcome = null, Dictionary<string, object?>? Data = null, Agentivity.Domain.Arguments.TypedValues? Values = null);
 
 public sealed record ChatResumedInteractionResult(Guid RunId, Guid RequestId);
 

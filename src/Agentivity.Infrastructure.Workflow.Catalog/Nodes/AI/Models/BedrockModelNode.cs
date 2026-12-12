@@ -34,10 +34,12 @@ public sealed class BedrockModelNode : ResourceNode, ILlmProvider
     private readonly CredentialsService _credentialsService;
     private readonly ILoggerFactory _loggerFactory;
     private readonly BedrockClientCache _clients;
+    private readonly Agentivity.Infrastructure.Core.Llm.Usage.ILlmUsageMeter? _meter;
 
-    public BedrockModelNode(CredentialsService credentialsService, ILoggerFactory loggerFactory, BedrockClientCache clients)
+    public BedrockModelNode(CredentialsService credentialsService, ILoggerFactory loggerFactory, BedrockClientCache clients, Agentivity.Infrastructure.Core.Llm.Usage.ILlmUsageMeter? meter = null)
         : base("ai.llm.model.bedrock")
     {
+        _meter = meter;
         _credentialsService = credentialsService ?? throw new ArgumentNullException(nameof(credentialsService));
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         _clients = clients ?? throw new ArgumentNullException(nameof(clients));
@@ -93,6 +95,6 @@ public sealed class BedrockModelNode : ResourceNode, ILlmProvider
         // The credentials are read on every call so that editing them takes effect at once: the cached client is reused only
         // while its fingerprint still matches what the credentials say now.
         string fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{accessKeyId}\n{secretAccessKey}\n{region}")));
-        return _clients.GetOrCreate(credentialsId, fingerprint, () => new BedrockLlmClient(accessKeyId, secretAccessKey, region, DefaultModelId, _loggerFactory.CreateLogger<BedrockLlmClient>()));
+        return _clients.GetOrCreate(credentialsId, fingerprint, () => new BedrockLlmClient(accessKeyId, secretAccessKey, region, DefaultModelId, _loggerFactory.CreateLogger<BedrockLlmClient>()) { Meter = _meter });
     }
 }

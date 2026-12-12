@@ -191,6 +191,11 @@ public static class HumanLoopConversationContextHelper
             messages.Add(new LlmChatMessage("tool", execution.ResultContent, ToolCallId: execution.ToolCallId));
         }
 
+        // The images given in answer are shown right after it: a tool result is a text for every provider, an image goes in a
+        // message of its own. Each is named as the answer names it.
+        if (resumeState.AnswerImages is { Count: > 0 } answerImages)
+            messages.Add(new LlmChatMessage("user", "The images given with the answer above, each named just before it.", Images: answerImages));
+
         if (!string.IsNullOrWhiteSpace(resumeState.ContinuationContext))
         {
             // Folded into the single leading system message rather than inserted as its own entry:
@@ -221,11 +226,35 @@ public static class HumanLoopConversationContextHelper
             return;
         }
 
-        messages.RemoveAll(message =>
+        if (string.IsNullOrWhiteSpace(pendingReview.ToolCallId))
+        {
+            return;
+        }
+
+        var index = messages.FindIndex(message =>
             string.Equals(message.Role, "assistant", StringComparison.OrdinalIgnoreCase)
             && message.ToolCalls is { Count: > 0 }
-            && message.ToolCalls.Any(toolCall => !string.IsNullOrWhiteSpace(pendingReview.ToolCallId) && string.Equals(toolCall.Id, pendingReview.ToolCallId, StringComparison.OrdinalIgnoreCase))
+            && message.ToolCalls.Any(toolCall => string.Equals(toolCall.Id, pendingReview.ToolCallId, StringComparison.Ordinal))
         );
+        if (index < 0)
+        {
+            return;
+        }
+
+        // The model may have asked in the same message as other tools. Those that ran keep their call, or their results would be
+        // left without one; those that never ran go with the question, as they would have no result.
+        var kept = messages[index].ToolCalls!
+            .Where(toolCall => !string.Equals(toolCall.Id, pendingReview.ToolCallId, StringComparison.Ordinal))
+            .Where(toolCall => messages.Any(message => string.Equals(message.ToolCallId, toolCall.Id, StringComparison.Ordinal)))
+            .ToList();
+        if (kept.Count == 0)
+        {
+            messages.RemoveAt(index);
+        }
+        else
+        {
+            messages[index] = messages[index] with { ToolCalls = kept };
+        }
     }
 
     private static string ResolveQuestionText(PendingHumanReview pendingReview)

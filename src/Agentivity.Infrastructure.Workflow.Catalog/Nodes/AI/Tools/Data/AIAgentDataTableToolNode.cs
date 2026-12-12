@@ -61,8 +61,8 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
         DefineInput(
             "tool_name_prefix",
             ArgumentType.Text,
-            "Prefix for this instance's tool names, e.g. \"trips\" → trips_select, trips_insert, trips_update, trips_delete, trips_find. Required whenever an agent has more than one Data Table tool connected — tool names must be unique per agent.",
-            DefaultPrefix,
+            "Prefix for this instance's tool names, e.g. \"trips\" → trips_select, trips_insert, trips_update, trips_delete, trips_find. When it is not given, it comes from the table's name (a table \"Staff\" gives staff_select…), so an agent can read several tables without setting it.",
+            null,
             ui: new ArgumentUiMetadata { Group = "Tools", Order = 10 },
             required: false
         );
@@ -90,10 +90,38 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
         DefineIcon(NodeIcon.Embedded("datatable"));
     }
 
-    private static string ResolvePrefix(ResourceBinding binding)
+    /// <summary>
+    /// The prefix of this instance's tool names: the one given, or else the table's name made into a name a tool can have
+    /// ("Staff" → staff, "Shifts" → shifts), so that two tables on one agent never give two tools of the same name.
+    /// </summary>
+    private static string ResolvePrefix(ResourceBinding binding, LiveDataTable? table)
     {
         string? prefix = binding.GetString("tool_name_prefix")?.Trim();
-        return string.IsNullOrEmpty(prefix) ? DefaultPrefix : prefix;
+        if (!string.IsNullOrEmpty(prefix))
+            return prefix;
+        return table is null ? DefaultPrefix : PrefixFromName(table.Name);
+    }
+
+    /// <summary>A name made into a prefix of tool names: lower-case letters, digits and underscores, starting with a letter.</summary>
+    public static string PrefixFromName(string name)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (char c in name.Normalize(System.Text.NormalizationForm.FormD))
+        {
+            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.NonSpacingMark)
+                continue;
+            if (char.IsAsciiLetterOrDigit(c))
+                sb.Append(char.ToLowerInvariant(c));
+            else if (sb.Length > 0 && sb[^1] != '_')
+                sb.Append('_');
+        }
+
+        string prefix = sb.ToString().Trim('_');
+        if (prefix.Length > 40)
+            prefix = prefix[..40].TrimEnd('_');
+        if (prefix.Length == 0)
+            return DefaultPrefix;
+        return char.IsAsciiLetter(prefix[0]) ? prefix : "table_" + prefix;
     }
 
     private static bool ResolveFlag(ResourceBinding binding, string key) => binding.GetBool(key) ?? true;
@@ -109,13 +137,15 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
     public async ValueTask<IReadOnlyList<JsonObject>> ListToolsAsync(ResourceBinding binding, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string prefix = ResolvePrefix(binding);
         LiveDataTable? table = null;
         string? tableId = binding.GetString("table_id")?.Trim();
         if (!string.IsNullOrEmpty(tableId))
         {
             table = await _rowStore.OpenAsync(tableId, cancellationToken).ConfigureAwait(false);
         }
+
+        string prefix = ResolvePrefix(binding, table);
+        string of = table is null ? "the Data Table" : $"the Data Table '{table.Name}'";
 
         IReadOnlyList<DataTableColumn> columns = table?.Schema.Columns ?? [];
         var tools = new List<JsonObject>();
@@ -125,7 +155,7 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
             int? maxRows = ResolveMaxRows(binding);
             tools.Add(LlmToolDefinitionJson.Create(
                 $"{prefix}_select",
-                "Search the rows of the Data Table: conditions in 'where' (all must be true), a sort in 'order_by', the columns to return in 'columns'. "
+                $"Search the rows of {of}: conditions in 'where' (all must be true), a sort in 'order_by', the columns to return in 'columns'. "
                     + (maxRows is { } max ? $"At most {max} rows come back at once; the answer always gives the total found, and 'next_offset' when there are more. " : "The answer always gives the total found. ")
                     + "Ask for only what you need: narrow with conditions rather than reading everything, and use limit 0 to count without reading.",
                 BuildSelectSchema(table?.SearchableColumns ?? []).ToJsonString(),
@@ -133,7 +163,7 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
             ));
             tools.Add(LlmToolDefinitionJson.Create(
                 $"{prefix}_find",
-                "Fetch a single row by its numeric id.",
+                $"Fetch a single row of {of} by its numeric id.",
                 """
                 {
                   "type": "object",
@@ -178,7 +208,7 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
             };
             tools.Add(LlmToolDefinitionJson.Create(
                 $"{prefix}_insert",
-                "Insert a new row into the Data Table. 'data' is a JSON object using exactly this table's columns.",
+                $"Insert a new row into {of}. 'data' is a JSON object using exactly this table's columns.",
                 insertSchema.ToJsonString()
             ));
         }
@@ -198,7 +228,7 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
             };
             tools.Add(LlmToolDefinitionJson.Create(
                 $"{prefix}_update",
-                "Update an existing row of the Data Table by id. 'data' only needs to contain the columns being changed.",
+                $"Update an existing row of {of} by id. 'data' only needs to contain the columns being changed.",
                 updateSchema.ToJsonString()
             ));
         }
@@ -207,7 +237,7 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
         {
             tools.Add(LlmToolDefinitionJson.Create(
                 $"{prefix}_delete",
-                "Delete a row by id.",
+                $"Delete a row of {of} by id.",
                 """
                 {
                   "type": "object",
@@ -368,7 +398,7 @@ public sealed class AIAgentDataTableToolNode : ResourceNode, IAgentTool
         // The table itself, in the workspace's database: what is written there is written at once.
         LiveDataTable table = await _rowStore.OpenAsync(tableId, cancellationToken).ConfigureAwait(false);
 
-        string prefix = ResolvePrefix(binding);
+        string prefix = ResolvePrefix(binding, table);
         string operation = toolName.StartsWith(prefix + "_", StringComparison.OrdinalIgnoreCase) ? toolName[(prefix.Length + 1)..] : toolName;
 
         bool Allowed(string flag) => ResolveFlag(binding, flag);

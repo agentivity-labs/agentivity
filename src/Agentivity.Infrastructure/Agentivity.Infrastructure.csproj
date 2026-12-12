@@ -25,6 +25,7 @@
     <PackageReference Include="Serilog" Version="4.4.0" />
     <PackageReference Include="HtmlAgilityPack" Version="1.12.4" />
     <PackageReference Include="AWSSDK.BedrockRuntime" Version="3.7.416" />
+    <PackageReference Include="AWSSDK.S3" Version="3.7.421.10" />
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Web\Scrapers\" />

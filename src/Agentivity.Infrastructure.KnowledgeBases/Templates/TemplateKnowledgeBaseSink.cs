@@ -52,7 +52,7 @@ public sealed class TemplateKnowledgeBaseSink(IEntityRepository<KnowledgeBaseEnt
         if (knowledgeBase.ToConfigure.Count == 0)
         {
             // Reading a source can take minutes: it goes on after the import; the base says where it stands.
-            _ = Task.Run(async () =>
+            _ = Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Run("knowledge_base.sync", async () =>
             {
                 try
                 {

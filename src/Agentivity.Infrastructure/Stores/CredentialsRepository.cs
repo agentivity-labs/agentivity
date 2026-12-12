@@ -23,7 +23,7 @@ namespace Agentivity.Infrastructure.Stores;
 /// when there is nothing to read with it: no key is ever made over credentials, which would lose their secrets for good.
 /// </para>
 /// </summary>
-public sealed class CredentialsRepository : ICredentialsRepository
+public sealed class CredentialsRepository : ICredentialsRepository, ISecretCipher
 {
     public const string CredentialType = "credential";
     public const string KeyType = "credential.key";
@@ -189,6 +189,17 @@ public sealed class CredentialsRepository : ICredentialsRepository
         if (removed)
             _logger.LogInformation("Deleted credentials {Id}", id);
         return removed;
+    }
+
+    /// <summary>A secret of something else than a connection (what a service gave a trigger), encrypted with the same key.</summary>
+    public async Task<string> ProtectAsync(string plain, CancellationToken cancellationToken = default) =>
+        (await ReadyAsync(cancellationToken).ConfigureAwait(false)).Encrypt(plain);
+
+    /// <summary>A secret <see cref="ProtectAsync"/> kept, in clear; null when this key cannot read it (encrypted with another one).</summary>
+    public async Task<string?> UnprotectAsync(string stored, CancellationToken cancellationToken = default)
+    {
+        var plain = (await ReadyAsync(cancellationToken).ConfigureAwait(false)).Decrypt(stored, out var unreadable);
+        return unreadable ? null : plain;
     }
 
     // ── The key, and what was kept before ───────────────────────────────────────────────────

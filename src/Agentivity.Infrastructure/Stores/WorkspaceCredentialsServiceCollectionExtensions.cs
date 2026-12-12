@@ -42,6 +42,7 @@ public static class WorkspaceCredentialsServiceCollectionExtensions
             )
         );
         services.AddSingleton<ICredentialsRepository>(sp => sp.GetRequiredService<CredentialsRepository>());
+        services.AddSingleton<ISecretCipher>(sp => sp.GetRequiredService<CredentialsRepository>());
         services.AddSingleton<IAppSettingsRepository>(sp =>
             new AppSettingsRepository(sp.GetRequiredService<IWorkspaceObjectStore>(), new AppSettingsOptions { StoragePath = configuration[$"{AppSettingsOptions.SectionName}:StoragePath"] }, sp.GetRequiredService<ILogger<AppSettingsRepository>>())
         );

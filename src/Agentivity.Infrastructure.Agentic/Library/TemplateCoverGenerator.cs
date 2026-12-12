@@ -23,50 +23,61 @@ public sealed class TemplateCoverException(string code, string message) : Except
 /// <summary>
 /// Draws the cover picture of a Template with the image model the user is connected to (an OpenAI connection, or the server's own
 /// key). Every cover is drawn in the same house style — <see cref="Style"/> — so the Templates of a catalog look like one family
-/// and sit well on the Agentivity site (pearl ground, flat pastel shapes with deep navy details, one yellow accent); only the subject changes. The subject is always the THEME of the
-/// Template (a travel planner is drawn with a plane and a beach, not with its team), so the covers say at a glance what each one is for.
+/// and sit well on the Agentivity site (a rich colored ground, bold flat shapes with deep navy details, simple characters); only the subject changes. The subject is what the
+/// Template CHANGES, as a before and an after (a pile of CVs becoming three chosen ones), so the covers say at a glance what each one is for.
 /// </summary>
 public sealed class TemplateCoverGenerator(IImageGenerationClient images, CredentialsService credentials, IOptions<OpenAIImageOptions> options)
 {
     /// <summary>The look shared by every Template cover. Change it here and all new covers follow.</summary>
     public const string Style =
-        "A polished, airy flat vector illustration for a software catalog card, landscape 3:2, in the visual language of the Agentivity website. "
-        + "The whole frame is filled by an opaque, very light cool-grey background (#F4F5FA) with a fine regular grid of small pale dots; never transparent, never a checkerboard. "
-        + "Clean rounded geometry, crisp edges, soft pastel fills (lavender #D9D4F5, sage green #CFE3D4, pale warm yellow #FFE9A8, soft sky blue #D6ECFA) with deep navy (#0D1B35) for outlines and small details. "
-        + "Very soft, subtle drop shadows under the objects. A single small accent of vivid yellow (#FFC83D). Calm, premium, friendly, full of clear detail, objects drawn large so they fill most of the frame. "
-        + "No text, no letters, no numbers, no logos, no people, no faces, no photo realism, no dark background.";
+        "A vibrant, joyful flat vector editorial illustration for a software catalog card, landscape 3:2, in the visual language of the Agentivity website. "
+        + "The whole frame is filled by an opaque background of one rich, saturated color (given below as the GROUND), with a few large soft shapes in lighter and darker tones of it for depth; never transparent, never a checkerboard, never grey. "
+        + "Clean rounded geometry, crisp edges, bold saturated fills (coral #FF6B5B, sunflower #FFC83D, mint #00C896, cyan #00CFFF, violet #6D00F5, white) with deep navy (#0D1B35) for outlines and small details. "
+        + "Soft shadows, warm light, strong contrast, full of clear detail, everything drawn large so it fills most of the frame. "
+        + "People are simple, friendly stylized characters with rounded bodies and minimal features (no detailed faces), with clear, lively body language. "
+        + "No text, no letters, no numbers, no logos, no photo realism.";
 
     /// <summary>
-    /// How the subject is staged. One is picked from the name of the Template (and the number of the attempt), so two Templates do not
-    /// share the same layout and "draw again" gives another one.
+    /// How the story is staged. One is picked from the name of the Template (and the number of the attempt), so two Templates do not
+    /// share the same layout and "draw again" gives another one. Each reads from the problem to what it becomes.
     /// </summary>
     private static readonly string[] Compositions =
     [
-        "Staging: one large hero object in the center, a few smaller related objects floating around it.",
-        "Staging: a small isometric scene on a floating rounded platform, with the related objects standing on it.",
-        "Staging: a layered scene with a horizon line, a big shape in the background and the related objects in front.",
-        "Staging: a flat-lay seen from above, the related objects neatly arranged on a soft rounded surface.",
-        "Staging: the related objects along a gentle diagonal, from small at the bottom left to large at the top right.",
-        "Staging: a big rounded shape framing the scene, the related objects overlapping its edge.",
+        "Staging: the frame split by a bold diagonal, the BEFORE at the bottom left, the AFTER larger at the top right, a bright ribbon of light crossing from one to the other.",
+        "Staging: a winding path from left to right, the BEFORE at its start, the AFTER at its end, small helpful sparks travelling along it.",
+        "Staging: the BEFORE small and grey-toned on the left, the AFTER big, bright and colorful in the center-right, a sweeping arrow-shaped swoosh between them.",
+        "Staging: a big rounded window in the center showing the AFTER, the BEFORE spilling out on the left edge and being sorted as it enters the window.",
+        "Staging: two connected rounded platforms, the BEFORE on a lower one on the left, the AFTER on a higher one on the right, a little bridge between them.",
+        "Staging: a conveyor of light from left to right, the BEFORE going in messy on the left, the AFTER coming out neat and finished on the right.",
     ];
 
     /// <summary>
-    /// What the picture is about. The model is asked to find, in the Template, the real-world subject people associate with it, and
-    /// to draw it with concrete, recognisable objects, never the team or the software behind it.
+    /// What the picture is about: what the Template changes. The problem it takes away on one side, the result it gives on the other,
+    /// and a person relieved by it, so the cover says what the Template is for, not only what it is about.
     /// </summary>
     private const string Subject =
-        "SUBJECT: illustrate the THEME of the use case described below, not the software that does it. Decide what a person would immediately associate with it and draw 3 to 6 concrete, specific, imaginative, recognisable real-world objects, places or scenes of that theme, composed as one lively picture "
-        + "(examples: a travel planner is an airplane, a suitcase, a palm tree on a beach and a map pin; customer support is a headset, speech bubbles and a ticket; recruiting is a CV sheet, a magnifier and a desk plant; invoicing is a receipt, a coin stack and a calculator; content marketing is a megaphone, a pen and a calendar). "
-        + "Do NOT draw a team, an org chart, nodes, hexagons, robots, computers or screens unless the theme itself is about them.";
+        "SUBJECT: tell, in one picture, what the use case described below CHANGES for the person who uses it, as a BEFORE and an AFTER. "
+        + "BEFORE: the concrete problem it takes away, drawn with real-world objects of that theme (an overflowing pile, a tangle, a long queue, a clock running out) and a stressed or overwhelmed character. "
+        + "AFTER: the concrete result it gives, the same objects now sorted, checked, delivered or done, and the same character relaxed, pleased or celebrating. "
+        + "(Examples: recruiting is a toppling pile of CV sheets and a buried recruiter, becoming three CVs with a gold check mark handed to a smiling recruiter; customer support is an inbox overflowing with angry speech bubbles, becoming calm replies sent and a happy customer; "
+        + "a travel planner is a mess of tickets, maps and receipts, becoming a neat itinerary, a suitcase and a palm-tree beach with a relaxed traveller; invoicing is a heap of crumpled receipts, becoming a filed invoice, a coin stack and a satisfied accountant.) "
+        + "The AFTER is the larger, brighter and happier part. Do NOT draw an org chart, nodes, hexagons, robots, computers or screens unless the theme itself is about them.";
 
-    /// <summary>The accent colors an author can pick: the house style stays, only its one touch of color changes.</summary>
+    /// <summary>The named grounds of the picture (an author may also give any color as #RRGGBB); the house style stays the same.</summary>
     public static readonly IReadOnlyDictionary<string, string> Accents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
-        ["yellow"] = "vivid yellow (#FFC83D)",
-        ["lavender"] = "vivid violet (#6D00F5)",
-        ["sage"] = "fresh mint green (#00C896)",
-        ["sky"] = "bright cyan (#00CFFF)",
+        ["navy"] = "a deep royal blue (#1E3A8A blending into #2F5BD3)",
+        ["yellow"] = "a warm sunflower yellow (#FFC83D blending into #FFB020)",
+        ["lavender"] = "a vivid violet (#6D00F5 blending into #8B5CF6)",
+        ["sage"] = "a fresh mint green (#00B386 blending into #00C896)",
+        ["sky"] = "a bright cyan blue (#00A8E8 blending into #00CFFF)",
+        ["coral"] = "a warm coral (#FF6B5B blending into #FF8A65)",
+        ["orange"] = "a bright tangerine orange (#FF7A00 blending into #FF9A3C)",
+        ["pink"] = "a vivid raspberry pink (#E91E8C blending into #FF4FA3)",
     };
+
+    /// <summary>The ground when the author picks none: the deep blue of the Agentivity site.</summary>
+    public const string DefaultAccent = "navy";
 
     /// <summary>The detail levels an author can pick, as the image model names them.</summary>
     public static readonly IReadOnlyList<string> Qualities = ["low", "medium", "high"];
@@ -83,9 +94,21 @@ public sealed class TemplateCoverGenerator(IImageGenerationClient images, Creden
             about = about[..500];
         }
 
-        var accent = brief.Accent is { } a && Accents.TryGetValue(a, out var color) ? $" For the single accent use {color} instead of yellow." : string.Empty;
+        var ground = Ground(brief.Accent);
         var composition = Compositions[(Stable(brief.Name) + Math.Max(0, brief.Variation ?? 0)) % Compositions.Length];
-        return $"{Style}{accent} {Subject} {composition} USE CASE: {about}.";
+        return $"{Style} GROUND: {ground}. {Subject} {composition} USE CASE: {about}.";
+    }
+
+    // The ground asked for: any color by its hex code (#RRGGBB), or one of the named ones; the blue of the site otherwise.
+    private static string Ground(string? accent)
+    {
+        var given = accent?.Trim();
+        if (given is { Length: 7 } && given[0] == '#' && given.Skip(1).All(Uri.IsHexDigit))
+        {
+            return $"the exact color {given.ToUpperInvariant()}, a rich saturated version of it filling the frame";
+        }
+
+        return given is not null && Accents.TryGetValue(given, out var named) ? named : Accents[DefaultAccent];
     }
 
     // A hash that does not change between runs, unlike string.GetHashCode.

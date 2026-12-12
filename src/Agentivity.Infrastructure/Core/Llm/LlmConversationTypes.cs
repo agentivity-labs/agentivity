@@ -49,6 +49,13 @@ public enum LlmPromptCacheMode
 
     /// <summary>Always mark the stable start of the request.</summary>
     On,
+
+    /// <summary>
+    /// Mark the instructions only, not the conversation: for a call that ends what it is part of (a team member's decision on
+    /// what happens next), whose conversation no later call sends again, while the next such call does send the same
+    /// instructions.
+    /// </summary>
+    InstructionsOnly,
 }
 
 /// <summary>
@@ -62,7 +69,13 @@ public enum LlmPromptCacheMode
 /// only matches ids — it isn't one. Consumers that decide what's safe to summarize/discard
 /// (<c>SummaryStep</c>) must never treat a placeholder as a genuine resolution.
 /// </param>
-public sealed record LlmChatMessage(string Role, string? Content, string? ToolCallId = null, IReadOnlyList<LlmToolCall>? ToolCalls = null, bool IsPlaceholder = false, IReadOnlyList<ImageAttachment>? Images = null)
+/// <param name="StablePrefixLength">
+/// For a system message: how many of its first characters are the same on every call of this agent (its instructions, the
+/// shared rules, its place in the team), before what changes from one call to the next (its workspace, the summary of the
+/// conversation). A provider with a prompt cache marks that part on its own, so a changed summary does not lose it. Null:
+/// the whole message is taken as one.
+/// </param>
+public sealed record LlmChatMessage(string Role, string? Content, string? ToolCallId = null, IReadOnlyList<LlmToolCall>? ToolCalls = null, bool IsPlaceholder = false, IReadOnlyList<ImageAttachment>? Images = null, int? StablePrefixLength = null)
 {
     public override string ToString()
     {
@@ -204,7 +217,9 @@ public sealed record LlmToolCall(string Id, string Name, string ArgumentsJson)
 /// </summary>
 /// <param name="CachedInputTokens">Input tokens the provider served from its prompt cache (included in <paramref name="TokensUsed"/>).</param>
 /// <param name="CacheWriteTokens">Input tokens written to the provider's prompt cache by this call (included in <paramref name="TokensUsed"/>).</param>
-public sealed record LlmConversationResponse(string? Content, int TokensUsed, string FinishReason, IReadOnlyList<LlmToolCall> ToolCalls, string? ReasoningContent = null, bool NeedsHumanInput = false, bool IsSelectionQuestion = false, int CachedInputTokens = 0, int CacheWriteTokens = 0)
+/// <param name="InputTokens">The whole input, the tokens of the cache included.</param>
+/// <param name="OutputTokens">What the model wrote, its reasoning included.</param>
+public sealed record LlmConversationResponse(string? Content, int TokensUsed, string FinishReason, IReadOnlyList<LlmToolCall> ToolCalls, string? ReasoningContent = null, bool NeedsHumanInput = false, bool IsSelectionQuestion = false, int CachedInputTokens = 0, int CacheWriteTokens = 0, int InputTokens = 0, int OutputTokens = 0)
 {
     public override string ToString()
     {

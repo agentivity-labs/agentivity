@@ -17,6 +17,20 @@ public sealed record CredentialsTemplate
     public int? Icon { get; init; }
     public string? IconColor { get; init; }
     public required IReadOnlyList<CredentialsFieldRequirement> Fields { get; init; }
+
+    /// <summary>
+    /// Where to get the token and the exact rights it needs, in Markdown, written so that it can be forwarded to an administrator.
+    /// </summary>
+    public string? Guide { get; init; }
+
+    /// <summary>The connection is tried before it is saved, and what is wrong is named.</summary>
+    public bool TestedOnSave { get; init; }
+
+    /// <summary>
+    /// The provider a person signs in at to make this connection (OAuth: <c>google</c>…), or null for one whose fields are typed. Such a
+    /// connection is made and renewed by the server: its tokens never reach the browser, and it is never made by typing them.
+    /// </summary>
+    public string? OAuthProvider { get; init; }
 }
 
 /// <summary>The families a connection template belongs to. A short, stable list: a template names one of them.</summary>

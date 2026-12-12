@@ -138,6 +138,11 @@ public static class ArgumentValueResolver
 
         expression = expression.Trim();
 
+        // {{ }} reads a value and computes nothing: "read_inbox.count > 0" read nothing, and the If it fed took false at every
+        // run without a word. What names a step and is not a path to one of its values is said, and stops the step.
+        if (IsInvalidExpression(expression) && NamesAStep(expression, state))
+            throw new InvalidExpressionException(expression);
+
         if (!TrySplitNodeIdAndPath(expression, state, out var nodeId, out var pathPart))
             return null;
 
@@ -147,8 +152,46 @@ public static class ArgumentValueResolver
         if (string.IsNullOrWhiteSpace(pathPart))
             return nodeOutput;
 
+        if (!IsPath(pathPart))
+            throw new InvalidExpressionException(expression);
+
         return NavigatePath(nodeOutput, pathPart);
     }
+
+    /// <summary>True when what the expression starts with is a step of the run (its outputs are kept as "step" or "step.output").</summary>
+    private static bool NamesAStep(string expression, IDictionary<string, object?> state)
+    {
+        var head = HeadRegex.Match(expression).Value;
+        return head.Length > 0 && state.Keys.Any(k => string.Equals(k, head, StringComparison.OrdinalIgnoreCase) || k.StartsWith(head + ".", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static readonly Regex HeadRegex = new(@"^[A-Za-z_$][\w$-]*", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>True when <paramref name="pathPart"/> (after a step's id) is only fields and indexes: <c>.count</c>, <c>.items[0].name</c>.</summary>
+    private static bool IsPath(string pathPart)
+    {
+        var trimmed = pathPart.Trim();
+        if (trimmed.StartsWith('.'))
+            trimmed = trimmed[1..];
+        var path = "." + trimmed;
+        var covered = 0;
+        foreach (Match match in PathSegmentRegex.Matches(path))
+        {
+            if (match.Index != covered)
+                return false;
+            covered += match.Length;
+        }
+
+        return covered == path.Length;
+    }
+
+    /// <summary>True when the text between {{ }} is not a path: a step's id, then its fields and indexes, and nothing else.</summary>
+    public static bool IsInvalidExpression(string expression) =>
+        !string.IsNullOrWhiteSpace(expression)
+        && !ValidExpression.IsMatch(expression.Trim());
+
+    // The same segments as PathSegmentRegex, after an id (which may have a hyphen).
+    private static readonly Regex ValidExpression = new(@"^[A-Za-z_$][\w$-]*(\.[A-Za-z_]\w*|\[\d+\]|\[""[^""]+""\]|\['[^']+'\])*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static object? NavigatePath(object? root, string pathPart)
     {

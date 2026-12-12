@@ -37,6 +37,9 @@ public interface IEntityRepository<TEntity> where TEntity : Entity
     ValueTask<StorageResult> MoveFolderAsync(string folderId, string? targetParentFolderId, CancellationToken cancellationToken = default);
 
     ValueTask<OperationResult<EntityVersionInfo>> GetVersionAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>The folder the entity is kept in: null at the top level, or when the library does not say.</summary>
+    ValueTask<string?> FolderOfAsync(string id, CancellationToken cancellationToken = default) => ValueTask.FromResult<string?>(null);
 }
 
 /// <summary>Lightweight version info for the current state of an entity (not the full version history — see <see cref="IWorkspaceObjectVersionStore"/> for that).</summary>

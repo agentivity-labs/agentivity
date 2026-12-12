@@ -8,7 +8,8 @@ namespace Agentivity.Infrastructure.Agentic.Library;
 /// workflows and data tables each keep their own folders: the path is followed in each library the Template adds to, and made
 /// where it is missing.
 /// </param>
-public sealed record TemplateImportOptions(bool DryRun = true, string? ModelConnection = null, bool IncludeRows = true, IReadOnlyList<string>? Folder = null);
+/// <param name="By">In whose name the schedules the Template carries are made (they run with that person's rights); the local owner when none.</param>
+public sealed record TemplateImportOptions(bool DryRun = true, string? ModelConnection = null, bool IncludeRows = true, IReadOnlyList<string>? Folder = null, Agentivity.Infrastructure.Identity.Caller? By = null);
 
 /// <param name="Status">would_create | created</param>
 public sealed record TemplateImportItem(string Kind, string OldId, string NewId, string Name, string Status);
@@ -36,6 +37,9 @@ public sealed record TemplateImportResult(
 )
 {
     public bool IsValid => Problems.Count == 0;
+
+    /// <summary>Every Solution it brings (the first is <see cref="Root"/>): several when they work together on shared data.</summary>
+    public IReadOnlyList<TemplateRoot> Roots { get; init; } = Root is null ? [] : [Root];
 
     /// <summary>What was (or would be) created without the author's own settings (a path on the server, a connection string), under its new identifier: to fill in before using it.</summary>
     public IReadOnlyList<TemplateToConfigure> ItemsToConfigure { get; init; } = [];

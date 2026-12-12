@@ -115,6 +115,14 @@ public sealed class CoreFirstOfNode : ToolNode, IPartialExecutionNode
         // Get all available inputs - values can be any type (string, JsonElement, etc.)
         var inputs = new List<InputValue> { new(1, GetInputValue(args, "value1")), new(2, GetInputValue(args, "value2")), new(3, GetInputValue(args, "value3")), new(4, GetInputValue(args, "value4")) };
 
+        // In a loop, a branch not taken this round still holds what it gave in an earlier one: the engine says which linked
+        // inputs did not come this time, and their values are left aside. A value with no input linked is always considered.
+        if (config.State.TryGetValue($"__not_arrived_{config.Node.Id}", out var notArrived) && notArrived is IEnumerable<string> ports)
+        {
+            var absent = ports.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            inputs = [.. inputs.Select(i => absent.Contains($"input{i.Index}") ? i with { Value = null } : i)];
+        }
+
         var receivedInputs = inputs.Where(i => i.Value != null).ToList();
 
         _logger.LogInformation("FirstOf node '{NodeId}': received {Count} of {Total} inputs, mode={Mode}, waitForAll={WaitForAll}", config.Node.Id, receivedInputs.Count, inputs.Count, mode, waitForAll);

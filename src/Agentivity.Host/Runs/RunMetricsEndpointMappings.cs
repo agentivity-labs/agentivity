@@ -1,3 +1,4 @@
+using Agentivity.Infrastructure.Core.Llm.Usage;
 using Agentivity.Infrastructure.Execution.Executions.Metrics;
 using Agentivity.Infrastructure.Http;
 using Microsoft.AspNetCore.Http;
@@ -21,7 +22,7 @@ internal static class RunMetricsEndpointMappings
 
         v1.MapGet(
                 "/runs/metrics/summary",
-                async ([FromServices] IExecutionMetricsStore store, [FromServices] Agentivity.Infrastructure.Execution.Executions.IExecutionRecordStore executions, CancellationToken ct) =>
+                async ([FromServices] IExecutionMetricsStore store, [FromServices] Agentivity.Infrastructure.Execution.Executions.IExecutionRecordStore executions, [FromServices] ILlmUsageStore? usage, CancellationToken ct) =>
                 {
                     var now = DateTimeOffset.UtcNow;
                     var startOfWeek = now.Date.AddDays(-(int)now.DayOfWeek);
@@ -86,14 +87,11 @@ internal static class RunMetricsEndpointMappings
                         }
                     }
 
-                    // The executions of this month by model: how many, their tokens and their cost (the usage pane of the
-                    // administration). An execution with no model said (a workflow without AI) is under null.
-                    var modelsThisMonth = sinceYearStart
-                        .Where(r => r.CompletedAtUtc.UtcDateTime.Year == now.Year && r.CompletedAtUtc.UtcDateTime.Month == now.Month)
-                        .GroupBy(r => string.IsNullOrWhiteSpace(r.ModelUsed) ? null : r.ModelUsed)
-                        .Select(g => new { model = g.Key, executions = g.Count(), tokens = g.Sum(r => (long)(r.TokensUsed ?? 0)), costUsd = g.Sum(r => r.CostUsd ?? 0) })
-                        .OrderByDescending(m => m.executions)
-                        .ToList();
+                    // The models of this month: the executions that called each and their tokens (the usage pane of the
+                    // administration).
+                    var startOfMonth = new DateTimeOffset(new DateTime(now.Year, now.Month, 1), TimeSpan.Zero);
+                    var models = usage is null ? [] : await usage.ByModelAsync(new LlmUsageQuery(startOfMonth, SpaceIds: SpacesShown()), ct).ConfigureAwait(false);
+                    var modelsThisMonth = models.Select(m => new { model = m.Key, executions = m.Executions, tokens = m.InputTokens + m.OutputTokens }).ToList();
 
                     return Results.Ok(
                         new
@@ -118,5 +116,13 @@ internal static class RunMetricsEndpointMappings
             .WithTags("Runs");
 
         return endpoints;
+    }
+
+    // The spaces the caller is looking at; null for all of them, which also shows the calls made outside any space.
+    private static IReadOnlySet<string>? SpacesShown()
+    {
+        if (Agentivity.Infrastructure.Identity.SpaceScope.ViewSpaceId is { } view)
+            return Agentivity.Infrastructure.Identity.SpaceScope.Access.Sees(view) ? new HashSet<string> { view } : new HashSet<string>();
+        return Agentivity.Infrastructure.Identity.SpaceScope.IsLimited ? Agentivity.Infrastructure.Identity.SpaceScope.Access.Visible : null;
     }
 }

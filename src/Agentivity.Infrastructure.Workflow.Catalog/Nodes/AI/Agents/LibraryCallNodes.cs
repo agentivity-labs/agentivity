@@ -1,3 +1,4 @@
+using Agentivity.Domain.Arguments;
 using Agentivity.Domain.Executable;
 using Agentivity.Domain.Execution;
 using Agentivity.Domain.Workflow;
@@ -94,20 +95,51 @@ public abstract class LibraryCallNode : BaseNode
         if (string.IsNullOrWhiteSpace(entityId))
             throw new InvalidOperationException($"No {what} is chosen for step '{config.Node.Id}'.");
 
-        var input = config.Resolve("input")?.ToString() ?? string.Empty;
+        // What it is given keeps its type: an image or a sound goes as a value of its own type, a file as a file; the text of the
+        // message then names it. Anything else is the text of the message, as before.
+        var given = config.Resolve("input");
+        var input = given switch
+        {
+            ImageRef image => image.FileName ?? "the image given",
+            WorkflowImagesRef images => $"{images.Images.Count} images given",
+            AudioRef audio => audio.FileName ?? "the sound given",
+            FileRef file => file.Name ?? "the file given",
+            IEnumerable<FileRef> files => "the files given",
+            _ => given?.ToString() ?? string.Empty,
+        };
 
         IExecutable executable = await Resolver.ResolveAsync(entityId, cancellationToken).ConfigureAwait(false);
         if (executable.Definition.Kind != _kind)
             throw new InvalidOperationException($"'{executable.Definition.Name}' is a {executable.Definition.Kind.ToString().ToLowerInvariant()}, and step '{config.Node.Id}' calls a {what}.");
 
-        // Build RunContext from workflow correlation or start a new one.
-        var parentCtx = services.CorrelationContext is not null ? RunContext.FromCorrelationContext(services.CorrelationContext, RunKind.Workflow) : RunContext.StartNew(RunKind.Workflow, config.Definition.Id);
+        // What it calls runs under the run of this workflow, in its execution: a question asked at any depth is a question of
+        // that execution, shown where the person talks to it, and the answer takes the whole chain up again. A run is never made
+        // out of the ids of the telemetry, which are only for the logs. A step run outside of a workflow engine has a run of its own.
+        var parentCtx = services.Run ?? RunContext.StartNew(RunKind.Workflow, config.Definition.Id);
 
         var childCtx = NestedCall.ChildContext(parentCtx, executable, entityId, config);
 
         Publish(parentCtx, RunEventKind.node_started, "LibraryCallStarted", new { nodeId = config.Node.Id, entityId, displayName = executable.Definition.Name });
 
         var args = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["input"] = input };
+        switch (given)
+        {
+            case FileRef file:
+                args["files"] = new List<FileRef> { file };
+                break;
+            case IEnumerable<FileRef> files:
+                args["files"] = files.ToList();
+                break;
+            case ImageRef image:
+                args["values"] = TypedValues.Of(("input", TypedValue.Image(image)));
+                break;
+            case WorkflowImagesRef images:
+                args["values"] = TypedValues.Of(("input", TypedValue.Images(images)));
+                break;
+            case AudioRef audio:
+                args["values"] = TypedValues.Of(("input", TypedValue.Audio(audio)));
+                break;
+        }
 
         ExecutorResult result;
         try
@@ -147,6 +179,25 @@ public abstract class LibraryCallNode : BaseNode
                     break;
                 case IReadOnlyList<string> list:
                     nodeResult.AddTextList(key, list);
+                    break;
+                case decimal number:
+                    nodeResult.AddNumber(key, (double)number);
+                    break;
+                // What it gives back keeps its type: an image, a sound, a file are outputs of their own type, never dropped.
+                case ImageRef image:
+                    nodeResult.AddImageRef(key, image);
+                    break;
+                case WorkflowImagesRef images:
+                    nodeResult.AddImagesRef(key, images);
+                    break;
+                case AudioRef audio:
+                    nodeResult.AddAudioRef(key, audio);
+                    break;
+                case FileRef file:
+                    nodeResult.AddFileRef(key, file);
+                    break;
+                case IReadOnlyList<FileRef> files:
+                    nodeResult.AddFilesRef(key, files);
                     break;
             }
         }

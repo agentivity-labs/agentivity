@@ -3,6 +3,13 @@ using Agentivity.Infrastructure.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 
+// A process a module starts beside the server, from this same program (the monitoring): only that module, none of the server.
+if (args is [Agentivity.Infrastructure.Modules.ModuleWorker.Command, var workerAssembly, var workerType, .. var workerArgs])
+{
+    Environment.ExitCode = await Agentivity.Infrastructure.Modules.ModuleWorker.RunAsync(workerAssembly, workerType, workerArgs);
+    return;
+}
+
 // Bootstrap console logger so Fatal exceptions are always visible before Serilog file sink is ready
 Log.Logger = new LoggerConfiguration().WriteTo.Console().CreateBootstrapLogger();
 

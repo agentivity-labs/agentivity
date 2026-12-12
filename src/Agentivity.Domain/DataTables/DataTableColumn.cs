@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Agentivity.Domain.Arguments;
 
@@ -18,11 +19,25 @@ public sealed class DataTableColumn
     [JsonPropertyName("required")]
     public bool Required { get; init; }
 
+    /// <summary>
+    /// The value a row takes when it gives none. Read from JSON it is a plain value (text, number, yes/no, list), never a
+    /// <see cref="JsonElement"/>: the default of a column sent through the API or kept on disk works as one given in code.
+    /// </summary>
     [JsonPropertyName("default")]
-    public object? Default { get; init; }
+    public object? Default
+    {
+        get => _default;
+        init => _default = Plain(value);
+    }
 
+    private readonly object? _default;
+
+    /// <summary>
+    /// The type of the column. A column said "Date" or "DateTime" keeps its dates as texts, as it always has: columns of days of their
+    /// own are a change of the Data Tables (how they are kept, the tables already made), not of the types of the platform.
+    /// </summary>
     [JsonIgnore]
-    public ArgumentType Type => Enum.TryParse<ArgumentType>(TypeName, ignoreCase: true, out var t) ? t : ArgumentType.Text;
+    public ArgumentType Type => Enum.TryParse<ArgumentType>(TypeName, ignoreCase: true, out var t) && t is not (ArgumentType.Date or ArgumentType.DateTime) ? t : ArgumentType.Text;
 
     [JsonIgnore]
     public object? DefaultValue => Default;
@@ -42,6 +57,39 @@ public sealed class DataTableColumn
         TypeName = type.ToString();
         Required = required;
         Default = defaultValue;
+    }
+
+    /// <summary>A value read from JSON as a plain value; any other value as it is.</summary>
+    public static object? Plain(object? value) => value is JsonElement element ? Plain(element) : value;
+
+    private static object? Plain(JsonElement element) =>
+        element.ValueKind switch
+        {
+            JsonValueKind.String => element.GetString(),
+            JsonValueKind.Number when element.TryGetInt64(out var whole) => whole,
+            JsonValueKind.Number => element.GetDouble(),
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Array => element.EnumerateArray().Select(Plain).ToList(),
+            JsonValueKind.Object => element.EnumerateObject().ToDictionary(p => p.Name, p => Plain(p.Value), StringComparer.OrdinalIgnoreCase),
+            _ => null,
+        };
+
+    /// <summary>Why <paramref name="value"/> cannot go in this column, in words a person or a model can act on; null when it can.</summary>
+    public string? WhyNotValid(object? value)
+    {
+        if (value is null)
+            return IsValidValue(null) ? null : $"'{Name}' is required: give it a value.";
+        if (IsValidValue(value))
+            return null;
+        var given = value is string text ? $"\"{(text.Length > 40 ? text[..40] + "…" : text)}\"" : value is System.Collections.IEnumerable ? "a list" : Convert.ToString(value, CultureInfo.InvariantCulture);
+        return Type switch
+        {
+            ArgumentType.Number => $"'{Name}' holds a number: {given} is not one.",
+            ArgumentType.Boolean => $"'{Name}' holds true or false: {given} is neither.",
+            ArgumentType.TextList => $"'{Name}' holds a list of texts, such as [\"a\", \"b\"]: {given} is not one.",
+            _ => $"'{Name}' cannot hold {given}.",
+        };
     }
 
     /// <summary>

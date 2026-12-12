@@ -1,29 +1,23 @@
-using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Agentivity.Domain.Credentials;
+using Agentivity.Infrastructure.Workflow.Catalog.Services.App.Connectors;
 using Agentivity.Infrastructure.Workflow.Services.CredentialsManagement;
 using Agentivity.Infrastructure.Workflows.Interactions;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace Agentivity.Infrastructure.Workflow.Catalog.Services.Communication;
 
-public sealed class SlackService
+/// <summary>Slack's API, shared by the Slack step, the Slack Channel with its agent tools, and the replies coming back.</summary>
+public sealed class SlackService : ConnectorService
 {
-    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan SignatureValidityWindow = TimeSpan.FromMinutes(5);
 
-    private readonly CredentialsService _credentialsService;
-    private readonly IHttpClientFactory _httpClientFactory;
-    private readonly ILogger _logger;
-
-    public SlackService(CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILogger logger)
-    {
-        _credentialsService = credentialsService ?? throw new ArgumentNullException(nameof(credentialsService));
-        _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
-        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-    }
+    public SlackService(CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILogger logger, IConfiguration? configuration = null)
+        : base(SlackOperations.Definition, credentialsService, httpClientFactory, logger, configuration) { }
 
     public async ValueTask<SlackMessageReceipt> SendMessageAsync(string credentialsId, string channelIdOrName, string message, string? threadTimestamp = null, CancellationToken cancellationToken = default)
     {
@@ -31,34 +25,14 @@ public sealed class SlackService
         ArgumentException.ThrowIfNullOrWhiteSpace(channelIdOrName);
         ArgumentException.ThrowIfNullOrWhiteSpace(message);
 
-        SlackSettings settings = await ResolveSettingsAsync(credentialsId, cancellationToken).ConfigureAwait(false);
-        var endpoint = new Uri(new Uri(settings.BaseUrl), "chat.postMessage");
-
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        JsonObject body = new() { ["channel"] = channelIdOrName, ["text"] = message, ["unfurl_links"] = false, ["unfurl_media"] = false };
+        if (threadTimestamp is not null)
         {
-            Content = new StringContent(
-                JsonSerializer.Serialize(
-                    new
-                    {
-                        channel = channelIdOrName,
-                        text = message,
-                        thread_ts = threadTimestamp,
-                        unfurl_links = false,
-                        unfurl_media = false,
-                    },
-                    SerializerOptions
-                ),
-                Encoding.UTF8,
-                "application/json"
-            ),
-        };
+            body["thread_ts"] = threadTimestamp;
+        }
 
-        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.BotToken);
-
-        using JsonDocument document = await SendSlackRequestAsync(settings.BotToken, httpRequest, cancellationToken).ConfigureAwait(false);
-        SlackMessageReceipt receipt = ReadMessageReceipt(document.RootElement);
-
-        _logger.LogInformation("Slack message sent to channel {Channel}", channelIdOrName);
+        SlackMessageReceipt receipt = ReadMessageReceipt(await PostAsync(credentialsId, "chat.postMessage", body, cancellationToken).ConfigureAwait(false));
+        Logger.LogInformation("Slack message sent to channel {Channel}", channelIdOrName);
         return receipt;
     }
 
@@ -69,30 +43,8 @@ public sealed class SlackService
         ArgumentException.ThrowIfNullOrWhiteSpace(messageTimestamp);
         ArgumentException.ThrowIfNullOrWhiteSpace(message);
 
-        SlackSettings settings = await ResolveSettingsAsync(credentialsId, cancellationToken).ConfigureAwait(false);
-        var endpoint = new Uri(new Uri(settings.BaseUrl), "chat.update");
-
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = new StringContent(
-                JsonSerializer.Serialize(
-                    new
-                    {
-                        channel = channelId,
-                        ts = messageTimestamp,
-                        text = message,
-                        unfurl_links = false,
-                        unfurl_media = false,
-                    },
-                    SerializerOptions
-                ),
-                Encoding.UTF8,
-                "application/json"
-            ),
-        };
-
-        using JsonDocument document = await SendSlackRequestAsync(settings.BotToken, httpRequest, cancellationToken).ConfigureAwait(false);
-        return ReadMessageReceipt(document.RootElement);
+        JsonObject body = new() { ["channel"] = channelId, ["ts"] = messageTimestamp, ["text"] = message, ["unfurl_links"] = false, ["unfurl_media"] = false };
+        return ReadMessageReceipt(await PostAsync(credentialsId, "chat.update", body, cancellationToken).ConfigureAwait(false));
     }
 
     public async ValueTask DeleteMessageAsync(string credentialsId, string channelId, string messageTimestamp, CancellationToken cancellationToken = default)
@@ -101,12 +53,7 @@ public sealed class SlackService
         ArgumentException.ThrowIfNullOrWhiteSpace(channelId);
         ArgumentException.ThrowIfNullOrWhiteSpace(messageTimestamp);
 
-        SlackSettings settings = await ResolveSettingsAsync(credentialsId, cancellationToken).ConfigureAwait(false);
-        var endpoint = new Uri(new Uri(settings.BaseUrl), "chat.delete");
-
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new StringContent(JsonSerializer.Serialize(new { channel = channelId, ts = messageTimestamp }, SerializerOptions), Encoding.UTF8, "application/json") };
-
-        using JsonDocument _ = await SendSlackRequestAsync(settings.BotToken, httpRequest, cancellationToken).ConfigureAwait(false);
+        _ = await PostAsync(credentialsId, "chat.delete", new JsonObject { ["channel"] = channelId, ["ts"] = messageTimestamp }, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<IReadOnlyList<SlackSearchResult>> SearchMessagesAsync(string credentialsId, string query, CancellationToken cancellationToken = default)
@@ -114,30 +61,27 @@ public sealed class SlackService
         ArgumentException.ThrowIfNullOrWhiteSpace(credentialsId);
         ArgumentException.ThrowIfNullOrWhiteSpace(query);
 
-        SlackSettings settings = await ResolveSettingsAsync(credentialsId, cancellationToken).ConfigureAwait(false);
-        var endpoint = new Uri(new Uri(settings.BaseUrl), "search.messages");
-
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, $"{endpoint}?query={Uri.EscapeDataString(query)}");
-        using JsonDocument document = await SendSlackRequestAsync(settings.BotToken, httpRequest, cancellationToken).ConfigureAwait(false);
-
-        if (!document.RootElement.TryGetProperty("messages", out JsonElement messagesElement) || !messagesElement.TryGetProperty("matches", out JsonElement matchesElement) || matchesElement.ValueKind != JsonValueKind.Array)
+        ConnectorSession session = await OpenAsync(credentialsId, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await session.SendAsync(HttpMethod.Get, "search.messages", new Dictionary<string, string> { ["query"] = query }, null, retryAll: true, cancellationToken).ConfigureAwait(false);
+        if (ConnectorJson.Read(answer, "messages.matches") is not JsonArray matches)
         {
             return [];
         }
 
         var results = new List<SlackSearchResult>();
-        foreach (JsonElement match in matchesElement.EnumerateArray())
+        foreach (JsonNode? match in matches)
         {
-            string? channelId = match.TryGetProperty("channel", out JsonElement channelElement) && channelElement.TryGetProperty("id", out JsonElement channelIdElement) ? channelIdElement.GetString() : null;
-            string? messageTimestamp = match.TryGetProperty("ts", out JsonElement tsElement) ? tsElement.GetString() : null;
-            string? threadTimestamp = match.TryGetProperty("thread_ts", out JsonElement threadElement) ? threadElement.GetString() : messageTimestamp;
-            string? userId = match.TryGetProperty("user", out JsonElement userElement) ? userElement.GetString() : null;
-            string? text = match.TryGetProperty("text", out JsonElement textElement) ? textElement.GetString() : null;
-
-            results.Add(new SlackSearchResult(channelId, messageTimestamp, threadTimestamp, userId, text));
+            string? messageTimestamp = ConnectorJson.Text(match?["ts"]);
+            results.Add(new SlackSearchResult(ConnectorJson.Text(ConnectorJson.Read(match, "channel.id")), messageTimestamp, ConnectorJson.Text(match?["thread_ts"]) ?? messageTimestamp, ConnectorJson.Text(match?["user"]), ConnectorJson.Text(match?["text"])));
         }
 
         return results;
+    }
+
+    private async Task<JsonNode?> PostAsync(string credentialsId, string method, JsonObject body, CancellationToken cancellationToken)
+    {
+        ConnectorSession session = await OpenAsync(credentialsId, cancellationToken).ConfigureAwait(false);
+        return await session.SendAsync(HttpMethod.Post, method, null, body, retryAll: false, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<string?> ValidateSignatureAsync(IEnumerable<string> credentialsIds, string timestamp, string signature, string rawBody, CancellationToken cancellationToken = default)
@@ -175,28 +119,9 @@ public sealed class SlackService
         return null;
     }
 
-    private async Task<SlackSettings> ResolveSettingsAsync(string credentialsId, CancellationToken cancellationToken)
-    {
-        Credentials credentials = await _credentialsService.GetByIdAsync(credentialsId, cancellationToken).ConfigureAwait(false) ?? throw new InvalidOperationException($"Credentials '{credentialsId}' not found.");
-
-        string? botToken = credentials.GetField("bot_token")?.Trim();
-        if (string.IsNullOrWhiteSpace(botToken))
-        {
-            throw new InvalidOperationException("Slack credentials are missing the 'bot_token' field.");
-        }
-
-        string baseUrl = credentials.GetField("base_url", "https://slack.com/api/").Trim();
-        if (!baseUrl.EndsWith("/", StringComparison.Ordinal))
-        {
-            baseUrl += "/";
-        }
-
-        return new SlackSettings(botToken, baseUrl, credentials.GetField("signing_secret")?.Trim());
-    }
-
     private async ValueTask<string?> GetSigningSecretAsync(string credentialsId, CancellationToken cancellationToken)
     {
-        Credentials credentials = await _credentialsService.GetByIdAsync(credentialsId, cancellationToken).ConfigureAwait(false) ?? throw new InvalidOperationException($"Credentials '{credentialsId}' not found.");
+        Credentials credentials = await Credentials.GetByIdAsync(credentialsId, cancellationToken).ConfigureAwait(false) ?? throw new InvalidOperationException($"Credentials '{credentialsId}' not found.");
 
         return credentials.GetField("signing_secret")?.Trim();
     }
@@ -209,43 +134,16 @@ public sealed class SlackService
         return $"v0={Convert.ToHexString(hash).ToLowerInvariant()}";
     }
 
-    private async ValueTask<JsonDocument> SendSlackRequestAsync(string botToken, HttpRequestMessage request, CancellationToken cancellationToken)
+    private static SlackMessageReceipt ReadMessageReceipt(JsonNode? answer)
     {
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", botToken);
-
-        using HttpClient client = _httpClientFactory.CreateClient();
-        using HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        string payload = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException($"Slack API request failed with status {(int)response.StatusCode}: {payload}");
-        }
-
-        var document = JsonDocument.Parse(payload);
-        if (!document.RootElement.TryGetProperty("ok", out JsonElement okElement) || !okElement.GetBoolean())
-        {
-            string? error = document.RootElement.TryGetProperty("error", out JsonElement errorElement) ? errorElement.GetString() : "unknown_error";
-            document.Dispose();
-            throw new InvalidOperationException($"Slack API returned an error: {error}");
-        }
-
-        return document;
-    }
-
-    private static SlackMessageReceipt ReadMessageReceipt(JsonElement root)
-    {
-        string channelId = root.TryGetProperty("channel", out JsonElement channelElement) ? channelElement.GetString() ?? string.Empty : string.Empty;
-        string messageTimestamp = root.TryGetProperty("ts", out JsonElement tsElement) ? tsElement.GetString() ?? string.Empty : string.Empty;
-
-        return new SlackMessageReceipt(channelId, messageTimestamp, messageTimestamp);
+        string messageTimestamp = ConnectorJson.Text(answer?["ts"]) ?? string.Empty;
+        return new SlackMessageReceipt(ConnectorJson.Text(answer?["channel"]) ?? string.Empty, messageTimestamp, messageTimestamp);
     }
 
     public sealed record SlackMessageReceipt(string ChannelId, string MessageTimestamp, string ThreadTimestamp);
 
     public sealed record SlackSearchResult(string? ChannelId, string? MessageTimestamp, string? ThreadTimestamp, string? UserId, string? Text);
 
-    private sealed record SlackSettings(string BotToken, string BaseUrl, string? SigningSecret);
 }
 
 internal static class SlackFormatting
@@ -283,6 +181,13 @@ internal static class SlackFormatting
         {
             _ = builder.AppendLine(mentionUsers.Trim());
             _ = builder.AppendLine();
+        }
+
+        // Delivered, not asked: the text alone. Nothing waits for a reply, so nothing asks for one.
+        if (request.Operation == HumanInteractionOperation.Send)
+        {
+            string text = !string.IsNullOrWhiteSpace(request.Message) ? request.Message.Trim() : !string.IsNullOrWhiteSpace(request.Description) ? request.Description.Trim() : request.Title;
+            return builder.Append(text).ToString().TrimEnd();
         }
 
         _ = builder.Append('*').Append(request.Title).AppendLine("*");

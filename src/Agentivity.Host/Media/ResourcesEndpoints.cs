@@ -7,12 +7,12 @@ using Microsoft.AspNetCore.Routing;
 namespace Agentivity.Host.Media;
 
 /// <summary>
-/// Basic-tier media serving — the local-disk counterpart to <see cref="LocalMediaResourceUrlResolver"/>,
-/// which is the only thing that ever points a client at this route. Streams straight from disk
+/// Basic-tier media serving — the counterpart to <see cref="LocalMediaResourceUrlResolver"/>,
+/// which is the only thing that ever points a client at this route. Streams from the file store of the workspace: from disk
 /// with HTTP Range support (<c>enableRangeProcessing: true</c>) so a large file (a video, say) is
-/// never buffered in memory and a browser can seek without downloading it whole. An Enterprise
-/// deployment swaps <see cref="IMediaResourceUrlResolver"/> for a CDN-backed one instead — this
-/// endpoint is then simply never called, since the resolved URL points at the CDN directly.
+/// never buffered in memory and a browser can seek without downloading it whole. Another
+/// <see cref="IMediaResourceUrlResolver"/> may point at a CDN instead — this endpoint is then
+/// simply never called, since the resolved URL points at the CDN directly.
 /// <para>
 /// Images (<see cref="ImageCacheService"/>) and audio (<see cref="AudioCacheService"/>) are
 /// cacheable today — this route is deliberately named generically (<c>/resources/{{id}}</c>, not
@@ -30,14 +30,22 @@ public static class ResourcesEndpoints
 
         v1.MapGet(
             "/resources/{id}",
-            (string id, ImageCacheService imageCache, AudioCacheService audioCache) =>
+            async (string id, bool? download, ImageCacheService imageCache, AudioCacheService audioCache, CancellationToken ct) =>
             {
-                var path = imageCache.GetCachedImagePath(id) ?? audioCache.GetCachedAudioPath(id);
-                if (path is null || !File.Exists(path))
+                if ((await imageCache.OpenAsync(id, ct) ?? await audioCache.OpenAsync(id, ct)) is not { } found)
                     return Results.NotFound();
 
-                var contentType = ContentTypeFromExtension(Path.GetExtension(path));
-                return Results.File(path, contentType, enableRangeProcessing: true);
+                var contentType = ContentTypeFromExtension(Path.GetExtension(found.Name));
+                // ?download=true: the browser saves the file instead of showing it.
+                var name = download == true ? found.Name : null;
+                if (found.LocalPath is { } path)
+                {
+                    // On disk: served from the file, a browser seeks in it (Range).
+                    await found.Content.DisposeAsync();
+                    return Results.File(path, contentType, fileDownloadName: name, enableRangeProcessing: true);
+                }
+                // In an object store: streamed as it comes.
+                return Results.Stream(found.Content, contentType, fileDownloadName: name);
             }
         )
             .WithSummary("Download a generated image or audio file");

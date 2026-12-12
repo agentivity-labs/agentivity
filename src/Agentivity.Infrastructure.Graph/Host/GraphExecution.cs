@@ -17,7 +17,12 @@ internal sealed class GraphExecution : IAsyncDisposable
     public SemaphoreSlim RuntimeLock { get; } = new(1, 1);
     private readonly TaskCompletionSource<GraphExecutionResult> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    // Released whenever something the scheduling loop waits for happens (a task ended, tasks added, resumed, asked to suspend):
+    // the loop waits on it instead of turning round, which kept a core busy for as long as a task ran.
+    private readonly SemaphoreSlim _changed = new(0, int.MaxValue);
+
     private volatile bool _isPaused;
+    private volatile bool _suspendRequested;
 
     /// <summary>The unique identifier for this graph execution.</summary>
     public GraphId GraphId { get; }
@@ -78,10 +83,44 @@ internal sealed class GraphExecution : IAsyncDisposable
         {
             _pauseGate.Release();
         }
+        NoteChange();
     }
+
+    /// <summary>Something the scheduling loop waits for happened: it looks at the graph again.</summary>
+    public void NoteChange()
+    {
+        try
+        {
+            _changed.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // Already told more than it will ever look.
+        }
+    }
+
+    /// <summary>
+    /// Waits until something happens (<see cref="NoteChange"/>), or <paramref name="atMost"/> has passed: a change that was not
+    /// told is seen that late, never missed.
+    /// </summary>
+    public Task WaitForChangeAsync(TimeSpan atMost, CancellationToken ct) => _changed.WaitAsync(atMost, ct);
 
     /// <summary>Cancels all active and future task executions for this graph.</summary>
     public void Cancel() => _cts.Cancel();
+
+    /// <summary>Whether the graph is asked to suspend: it starts no task, and ends once those in progress have finished.</summary>
+    public bool SuspendRequested => _suspendRequested;
+
+    /// <summary>
+    /// Asks the graph to suspend at its next safe point (see <see cref="IGraphHost.SuspendAsync"/>). A graph held by a pause is
+    /// let go, so that its scheduling loop sees the request and ends.
+    /// </summary>
+    public void RequestSuspend()
+    {
+        _suspendRequested = true;
+        Resume();
+        NoteChange();
+    }
 
     // ──────────────────────────────────────────────────────────────────────────────
     // Pause gate: acquired per scheduling cycle, released immediately after activation

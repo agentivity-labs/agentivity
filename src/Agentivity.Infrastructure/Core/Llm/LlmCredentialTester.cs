@@ -39,7 +39,7 @@ public sealed record LlmCredentialTestResult(string Status, string Message, IRea
 /// but costs no token. A wrong key is told at once, and a right one comes back with the models it can use. The call is made from
 /// the server with the stored credential, so the key never reaches the browser.
 /// </summary>
-public sealed class LlmCredentialTester(IHttpClientFactory httpClientFactory)
+public sealed class LlmCredentialTester(IHttpClientFactory httpClientFactory, Agentivity.Infrastructure.Workflow.Services.CredentialsManagement.ILlmModelOffer? offer = null)
 {
     private const string AnthropicVersion = "2023-06-01";
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
@@ -51,7 +51,7 @@ public sealed class LlmCredentialTester(IHttpClientFactory httpClientFactory)
     public const string LanguageModelFamily = "llm";
 
     /// <summary>The credential templates that hold a language-model connection.</summary>
-    public static readonly IReadOnlyList<string> LanguageModelTemplates = ["anthropic", "openai", "gemini", "xai", "deepseek", "aws_bedrock"];
+    public static readonly IReadOnlyList<string> LanguageModelTemplates = ["anthropic", "openai", "gemini", "xai", "deepseek", "openrouter", "aws_bedrock"];
 
     public static bool IsLanguageModelTemplate(string templateId) => LanguageModelTemplates.Contains(templateId, StringComparer.OrdinalIgnoreCase);
 
@@ -92,9 +92,23 @@ public sealed class LlmCredentialTester(IHttpClientFactory httpClientFactory)
         try
         {
             using var client = httpClientFactory.CreateClient("agentivity-llm");
+            if (template == "openrouter")
+            {
+                // Its list of models answers without a key: this call tells whether the key is good, and costs nothing.
+                using var keyRequest = new HttpRequestMessage(HttpMethod.Get, request.RequestUri!.ToString()[..^"/models".Length] + "/key");
+                keyRequest.Headers.TryAddWithoutValidation("Authorization", request.Headers.Authorization?.ToString() ?? request.Headers.GetValues("Authorization").First());
+                using var keyResponse = await client.SendAsync(keyRequest, timeout.Token).ConfigureAwait(false);
+                if (keyResponse.StatusCode == HttpStatusCode.Unauthorized)
+                    return Interpret(template, keyResponse.StatusCode, string.Empty, configuredModel);
+            }
+
             using var response = await client.SendAsync(request, timeout.Token).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
-            return Interpret(template, response.StatusCode, body, configuredModel);
+            var result = Interpret(template, response.StatusCode, body, configuredModel);
+            // OpenRouter lists hundreds of models: only those known to work well are offered.
+            if (offer?.ModelsOf(template) is { } offered && result.Models.Count > 0)
+                result = result with { Models = [.. result.Models.Where(m => offered.Contains(m, StringComparer.OrdinalIgnoreCase))] };
+            return result;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

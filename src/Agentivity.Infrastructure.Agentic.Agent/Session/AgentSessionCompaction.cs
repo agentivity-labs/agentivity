@@ -77,6 +77,19 @@ public static class AgentSessionCompaction
     /// </summary>
     public static async ValueTask<string> CompactAsync(ILlmProvider provider, ResourceBinding binding, string? existingSummary, IReadOnlyList<LlmChatMessage> delta, CompactionOptions options, CancellationToken ct)
     {
+        // Never blocks the caller's turn on this — a compaction failure (network error, provider
+        // outage) must not derail the actual conversation, just leave the summary stale until the
+        // next successful call.
+        var (summary, _) = await TryCompactAsync(provider, binding, existingSummary, delta, options, ct).ConfigureAwait(false);
+        return summary ?? existingSummary ?? string.Empty;
+    }
+
+    /// <summary>
+    /// Same model call as <see cref="CompactAsync"/>, for a caller that must not go on with a stale summary (a team, whose
+    /// members only learn what the others did from it): the updated summary, or why the call failed.
+    /// </summary>
+    public static async ValueTask<(string? Summary, string? Error)> TryCompactAsync(ILlmProvider provider, ResourceBinding binding, string? existingSummary, IReadOnlyList<LlmChatMessage> delta, CompactionOptions options, CancellationToken ct)
+    {
         var prompt = BuildSummaryPrompt(existingSummary, delta);
         var messages = new List<LlmChatMessage> { new("user", prompt) };
         var llmOptions = new LlmConversationOptions(Temperature: options.Temperature, MaxTokens: options.SummaryMaxTokens, ToolChoiceMode: LlmToolChoiceMode.None, AllowParallelToolCalls: false);
@@ -84,30 +97,45 @@ public static class AgentSessionCompaction
         try
         {
             var result = await provider.CompleteConversationAsync(binding, messages, null, llmOptions, ct).ConfigureAwait(false);
-            return result.IsSuccess && result.Value is { } response && !string.IsNullOrWhiteSpace(response.Content)
-                ? response.Content.Trim()
-                : existingSummary ?? string.Empty;
+            if (!result.IsSuccess)
+                return (null, result.Error ?? "the model call failed");
+            return result.Value is { } response && !string.IsNullOrWhiteSpace(response.Content) ? (response.Content.Trim(), null) : (null, "the model returned an empty summary");
         }
-        catch (Exception) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            // Never blocks the caller's turn on this — a compaction failure (network error,
-            // provider outage) must not derail the actual conversation, just leave the summary
-            // stale until the next successful call.
-            return existingSummary ?? string.Empty;
+            return (null, ex.Message);
         }
     }
 
+    /// <summary>
+    /// The summary with <paramref name="delta"/> added at its end as it is, in the words the compaction call would read: no
+    /// model call, nothing lost, and the start of the summary stays the same. A team adds its turns this way while the
+    /// summary is short, and compacts only past a threshold.
+    /// </summary>
+    public static string AppendTurns(string? existingSummary, IReadOnlyList<LlmChatMessage> delta)
+    {
+        var turns = DescribeDelta(delta).TrimEnd();
+        return string.IsNullOrWhiteSpace(existingSummary) ? turns : $"{existingSummary.TrimEnd()}\n\n{turns}";
+    }
+
+    /// <summary>
+    /// The request that updates the rolling summary. In English, and asking for the conversation's own language: the summary
+    /// is folded into the prompt of every later turn (and of every member of a team), so its language becomes theirs —
+    /// written in French whatever the conversation, it made an English team's specialists answer and ask in French.
+    /// </summary>
+    public const string SummaryPromptOpening = "Current summary of the conversation:";
+
     public static string BuildSummaryPrompt(string? existingSummary, IReadOnlyList<LlmChatMessage> delta)
     {
-        var existingTranscript = string.IsNullOrWhiteSpace(existingSummary) ? "(aucun résumé pour l'instant)" : existingSummary;
+        var existingTranscript = string.IsNullOrWhiteSpace(existingSummary) ? "(no summary yet)" : existingSummary;
         return $"""
-            Résumé actuel de la conversation :
+            {SummaryPromptOpening}
             {existingTranscript}
 
-            Nouveaux échanges à intégrer :
+            New exchanges to fold in:
             {DescribeDelta(delta)}
 
-            Mets à jour le résumé pour qu'il inclue ces nouveaux échanges, en conservant ce qui reste pertinent du résumé actuel. Le résumé doit toujours porter, en plus des faits : (1) le but ou la demande d'ensemble (ce que la personne cherche à accomplir, pas seulement ce qu'elle a dit), et (2) où en est la situation maintenant. Préserve explicitement les faits courts et discrets (identifiants, montants, noms, dates, statuts) — ne les résume jamais de façon vague, une information précise perdue ne peut pas être reconstituée ensuite. En revanche, si les nouveaux échanges contiennent un livrable long (article, rapport, document...), ne cherche pas à en reproduire ou détailler le contenu ici — note seulement son sujet et son existence en une phrase, ce contenu reste disponible intégralement ailleurs. Réponds uniquement avec le texte du résumé mis à jour, sans préambule ni commentaire.
+            Update the summary so that it includes these new exchanges, keeping what is still relevant from the current summary. Besides the facts, the summary must always carry: (1) the overall goal or request (what the person is trying to achieve, not only what they said), and (2) where things stand now. Explicitly keep short, discrete facts (identifiers, amounts, names, dates, statuses) — never summarize them vaguely: a precise piece of information lost cannot be recovered later. On the other hand, if the new exchanges contain a long deliverable (article, report, document...), do not reproduce or detail its content here — just note its subject and that it exists, in one sentence: that content remains available in full elsewhere. Write the summary in the language the people in the conversation use, never in another one. Reply only with the text of the updated summary, without preamble or comment.
             """;
     }
 
@@ -212,11 +240,11 @@ public static class AgentSessionCompaction
             if (message.ToolCalls is { Count: > 0 })
             {
                 foreach (var call in message.ToolCalls)
-                    builder.AppendLine($"{message.Role} a appelé '{call.Name}' avec : {call.ArgumentsJson}");
+                    builder.AppendLine($"{message.Role} called '{call.Name}' with: {call.ArgumentsJson}");
             }
             else if (!string.IsNullOrWhiteSpace(message.ToolCallId))
             {
-                builder.AppendLine($"Résultat de l'outil : {message.Content}");
+                builder.AppendLine($"Tool result: {message.Content}");
             }
             else if (!string.IsNullOrWhiteSpace(message.Content))
             {

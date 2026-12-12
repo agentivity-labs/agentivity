@@ -45,7 +45,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IWorkspaceStoreContribution>(sp =>
         {
             var provisioner = sp.GetRequiredService<IWorkspaceProvisioner>();
-            var store = provisioner.CreateStore(workflowStoragePath, new WorkspaceDomainTypes(["workflow.definition"], SpaceScoped: true));
+            var store = provisioner.CreateStore(workflowStoragePath, new WorkspaceDomainTypes(["workflow.definition"], SpaceScoped: true, Domain: WorkspaceDomainTypes.Library));
             var versionStorePath = Path.Combine(Path.GetDirectoryName(workflowStoragePath) ?? workflowStoragePath, ".versions");
             var versionStore = provisioner.CreateVersionStore(versionStorePath, store);
             return new WorkspaceStoreContribution(["workflow.definition"], store, versionStore);
@@ -85,23 +85,6 @@ public static class ServiceCollectionExtensions
                 },
             ])
         );
-        // AI Assistant chat panel (Studio node editor) — ships disabled: reliable output depends
-        // on the underlying node/condition primitives being stable, which they're still shaking
-        // out. Flip Enabled to true once that's no longer a concern; the frontend already reads
-        // this flag (FeatureKeys.aiAssistant) to show/hide the panel, no other wiring needed.
-        services.AddSingleton<IFeatureContributor>(
-            new FixedFeatureContributor([
-                new FeatureDescriptor
-                {
-                    Key = "ai_assistant",
-                    Name = "AI Assistant",
-                    Description = "Chat assistant that helps build and modify workflows from the node editor.",
-                    Installed = true,
-                    Enabled = false,
-                    ApiAvailable = true,
-                },
-            ])
-        );
         services.AddSingleton<WorkflowService>();
 
         services.AddSingleton<IDebugTraceProjectionTarget, WorkflowDebugTraceProjectionTarget>();
@@ -117,9 +100,12 @@ public static class ServiceCollectionExtensions
             Agentivity.Infrastructure.Workflows.Resources.NodeInstanceRegistry.Use(factory);
             return factory;
         });
-        // Durable run records (_cache/runs/records) — the RunRepository writes through on every
+        // Durable run records — the RunRepository writes through on every
         // lifecycle transition and lazily reloads after a restart (EPIC durable-execution).
-        services.TryAddSingleton<IRunRecordStore, DiskRunRecordStore>();
+        // In the history of the workspace (its database) where its module brings one; on disk otherwise (a test).
+        services.TryAddSingleton(sp => new Agentivity.Infrastructure.Execution.History.HistoryTakeOver(sp.GetRequiredService<Agentivity.Infrastructure.Execution.History.IHistoryStore>(), sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<Agentivity.Infrastructure.Execution.History.HistoryTakeOver>>(), sp.GetService<Microsoft.Extensions.Configuration.IConfiguration>()));
+        services.TryAddSingleton<IRunRecordStore>(sp => sp.GetService<Agentivity.Infrastructure.Execution.History.IHistoryStore>() is { } history
+            ? new Agentivity.Infrastructure.Execution.History.HistoryRunRecordStore(history, sp.GetRequiredService<Agentivity.Infrastructure.Execution.History.HistoryTakeOver>()) : new DiskRunRecordStore());
         // ROI ("time saved") metrics are registered against IExecutionRecordStore instead (see
         // AgentivityHost.cs / MetricsRecordingExecutionStore) — a run is an internal
         // execution-tracking detail, not the generic per-user-action concept metrics are about.
@@ -132,8 +118,12 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(sp => ActivatorUtilities.CreateInstance<WorkflowEngine>(sp, sp.GetRequiredService<INodeFactory>()));
         services.AddSingleton<InteractionStore>();
         services.TryAddSingleton<IInteractionRequestStore>(sp => sp.GetRequiredService<InteractionStore>());
+        // A question still waiting keeps its execution in the history; the cleanup forgets the others with it.
+        services.AddSingleton<Agentivity.Infrastructure.Execution.History.IExecutionHistoryPart>(sp => sp.GetRequiredService<InteractionStore>());
         services.AddSingleton<WorkflowInteractionService>();
         services.AddSingleton<Agentivity.Infrastructure.Interactions.IResumableEngine, Workflows.Interactions.WorkflowResumableEngine>();
+        // A step of a workflow with a run of its own (the agent of an AI Agent step) is taken up on its own, its workflow after it.
+        services.AddSingleton<Agentivity.Infrastructure.Interactions.IResumableEngine, Workflows.Interactions.WorkflowStepResumableEngine>();
         services.AddSingleton<IInboundMessageResolver, HumanInteractionChannelResolver>();
         services.AddSingleton<Agentivity.Infrastructure.Workflows.Validation.WorkflowValidator>(sp =>
         {

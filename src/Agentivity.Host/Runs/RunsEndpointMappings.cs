@@ -54,7 +54,7 @@ internal static class RunsEndpointMappings
         // concept.
         v1.MapGet(
                 "/runs",
-                async ([FromQuery] string? entityId, [FromQuery] string[]? state, [FromServices] IRunRecordStore runRecordStore, [FromServices] IExecutionRecordStore executionStore, CancellationToken ct) =>
+                async ([FromQuery] string? entityId, [FromQuery] string[]? state, [FromQuery] bool? rootOnly, [FromServices] IRunRecordStore runRecordStore, [FromServices] IExecutionRecordStore executionStore, [FromServices] Agentivity.Infrastructure.Execution.Executable.IExecutableResolver resolver, HttpContext http, CancellationToken ct) =>
                 {
                     IReadOnlyList<RunRecord> records;
                     string? scopedEntityKind = null;
@@ -95,7 +95,14 @@ internal static class RunsEndpointMappings
                     }
 
                     // Only the runs of the executions of the spaces seen.
-                    records = await Agentivity.Host.Agentic.ExecutionsEndpoints.RunsSeenAsync(records, executionStore, ct).ConfigureAwait(false);
+                    records = await Agentivity.Host.Agentic.ExecutionsEndpoints.RunsSeenAsync(records, executionStore, ct, http).ConfigureAwait(false);
+
+                    // Only what a person started (rootOnly): not the run of an agent a workflow step called, nor a member's turn in a
+                    // team, which are parts of the execution that started them.
+                    if (rootOnly == true)
+                        records = [.. records.Where(r => string.IsNullOrEmpty(r.ParentRunId))];
+
+                    var names = await Agentivity.Host.Agentic.ExecutionsEndpoints.EntityNamesAsync(resolver, ct).ConfigureAwait(false);
 
                     // Resolve each run's StreamId via its ExecutionRecord — needed by the frontend to
                     // reconnect to the run's SSE channel (chat, live status) after navigating away and
@@ -120,6 +127,8 @@ internal static class RunsEndpointMappings
                             {
                                 runId = r.RunId,
                                 entityId = r.EntityId,
+                                // The name of what runs, as it is now: null once it is deleted.
+                                entityName = r.EntityId is { } id ? names.GetValueOrDefault(id) : null,
                                 entityKind = r.EntityKind,
                                 executionId = r.ExecutionId,
                                 streamId = r.ExecutionId is not null ? streamIds.GetValueOrDefault(r.ExecutionId) : null,
@@ -296,14 +305,20 @@ internal static class RunsEndpointMappings
         // Cancels any run type via the unified IRunRepository.
         v1.MapPost(
                 "/runs/{runId}/cancel",
-                async (string runId, [FromServices] IRepository<RunContext, RunRecord> runRepository, [FromServices] IRunEventBus eventBus) =>
+                async (string runId, [FromServices] IRepository<RunContext, RunRecord> runRepository, [FromServices] IRunEventBus eventBus, [FromServices] InteractionStore interactionStore) =>
                 {
                     var entry = await runRepository.FindAsync(runId).ConfigureAwait(false);
                     if (entry is null)
                         return Results.NotFound(new { error = $"Run '{runId}' not found." });
 
                     if (entry.TryCancel())
+                    {
                         await runRepository.AddAsync(entry).ConfigureAwait(false);
+                        // Its question goes with it: the form is no longer offered, and an answer has nothing to take up again.
+                        if (Guid.TryParse(runId, out var cancelledRun))
+                            foreach (var request in interactionStore.GetPendingRequestsForRun(cancelledRun))
+                                interactionStore.RemoveRequest(request.Id);
+                    }
 
                     var runKind = entry.Kind;
                     eventBus.Publish(new RunEvent(RunId: runId, DefinitionId: entry.Kind.ToString().ToLowerInvariant(), RunKind: runKind, Kind: RunEventKind.run_cancelled, EventName: "run_cancelled", OccurredAtUtc: DateTimeOffset.UtcNow, Terminal: true, ExecutionId: entry.Execution.ExecutionId));
@@ -311,8 +326,9 @@ internal static class RunsEndpointMappings
                 }
             )
             .WithName("CancelUnifiedRun")
+            .WithExamples(response: """{"runId":"e55d3490-74f6-4e14-8d0f-f8ab80ee4301","state":"cancelled"}""")
             .WithSummary("Cancel a run for any entity kind (agent, team, workflow)")
-            .Publishable(Agentivity.Infrastructure.Identity.PublishableAccess.ItsRun)
+            .ForApps(Agentivity.Infrastructure.Identity.AppAccess.ItsRun)
             .WithTags("Runs");
 
         // DELETE /api/v1/runs/{runId}
@@ -347,19 +363,14 @@ internal static class RunsEndpointMappings
         // POST /api/v1/runs/{runId}/pause
         v1.MapPost(
                 "/runs/{runId}/pause",
-                async (string runId, [FromServices] IRepository<RunContext, RunRecord> runRepository, [FromServices] ITeamEngine? teamEngine, CancellationToken ct) =>
+                async (string runId, [FromServices] IRepository<RunContext, RunRecord> runRepository, [FromServices] ITeamEngine? teamEngine, [FromServices] DurableRunService? durable, CancellationToken ct) =>
                 {
                     var entry = await runRepository.FindAsync(runId, ct).ConfigureAwait(false);
                     if (entry is null)
                         return Results.NotFound(new { error = $"Run '{runId}' not found." });
 
-                    if (!entry.TryPause())
+                    if (!await RunPausing.PauseAsync(entry, durable, runRepository, teamEngine, ct).ConfigureAwait(false))
                         return ApiConflictError(code: "run_pause_conflict", userMessage: "This run cannot be paused in its current state.", detail: $"Cannot pause run '{runId}' in state '{entry.Status}'.", context: new { runId, state = entry.Status.ToString() });
-                    await runRepository.AddAsync(entry, ct).ConfigureAwait(false);
-
-                    // For team runs, also pause the team engine's graph host.
-                    if (entry.Kind == RunKind.Team && teamEngine is not null)
-                        await teamEngine.PauseAsync(runId, ct).ConfigureAwait(false);
 
                     return Results.Ok(new { runId, state = "paused" });
                 }
@@ -373,19 +384,14 @@ internal static class RunsEndpointMappings
         // (POST /api/v1/executions/{executionId}/respond), not here.
         v1.MapPost(
                 "/runs/{runId}/unpause",
-                async (string runId, [FromServices] IRepository<RunContext, RunRecord> runRepository, [FromServices] ITeamEngine? teamEngine, CancellationToken ct) =>
+                async (string runId, [FromServices] IRepository<RunContext, RunRecord> runRepository, [FromServices] ITeamEngine? teamEngine, [FromServices] DurableRunService? durable, CancellationToken ct) =>
                 {
                     var entry = await runRepository.FindAsync(runId, ct).ConfigureAwait(false);
                     if (entry is null)
                         return Results.NotFound(new { error = $"Run '{runId}' not found." });
 
-                    if (!entry.TryResume())
+                    if (!await RunPausing.UnpauseAsync(entry, durable, runRepository, teamEngine, ct).ConfigureAwait(false))
                         return ApiConflictError(code: "run_unpause_conflict", userMessage: "This run cannot be unpaused in its current state.", detail: $"Cannot unpause run '{runId}' in state '{entry.Status}'.", context: new { runId, state = entry.Status.ToString() });
-                    await runRepository.AddAsync(entry, ct).ConfigureAwait(false);
-
-                    // For team runs, also resume the team engine's graph host.
-                    if (entry.Kind == RunKind.Team && teamEngine is not null)
-                        await teamEngine.ResumeAsync(runId, ct).ConfigureAwait(false);
 
                     return Results.Ok(new { runId, state = "running" });
                 }

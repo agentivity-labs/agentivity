@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Agentivity.Domain.Common;
+using Microsoft.Extensions.Logging;
 
 namespace Agentivity.Infrastructure.Core.Llm;
 
@@ -15,20 +16,62 @@ public sealed class OpenAiChatCompletions : LlmApiGeneration
 
     internal override async Task<OperationResult<LlmConversationResponse>> SendAsync(LlmApiCall call, CancellationToken cancellationToken)
     {
-        var payloadResult = BuildPayload(call.Model, call.Messages, call.Tools, call.Options);
-        if (payloadResult.IsFailure || payloadResult.Value is null)
-        {
-            return OperationResult<LlmConversationResponse>.Failure(payloadResult.Error ?? "Failed to build LLM payload.");
-        }
-
+        // A model behind this format may refuse a forced tool call (the latest Claude through OpenRouter: "tool_choice: type 'tool'
+        // and 'any' are not supported"): the call is then asked for in words, with tool_choice auto, as AnthropicMessages does, and
+        // that is remembered per address and model once it worked.
+        var forcesTool = call.Options.ToolChoiceMode == LlmToolChoiceMode.Required && call.ToolNames is not null && call.Tools is { Count: > 0 };
+        var inWords = forcesTool && AnthropicModelQuirks.ForcedToolChoiceRejected(call.Address, call.Model);
+        var firm = false;
+        var learned = false;
         var headers = new Dictionary<string, string> { ["Authorization"] = $"Bearer {call.ApiKey}" };
-        var reply = await call.Transport.SendAsync(new LlmWireRequest("LLM", "/chat/completions", payloadResult.Value, headers, call.Model), cancellationToken).ConfigureAwait(false);
-        if (reply.Body.IsFailure || reply.Body.Value is null)
-        {
-            return OperationResult<LlmConversationResponse>.Failure(reply.Body.Error ?? "LLM request failed.");
-        }
 
-        return ParseResponse(reply.Body.Value, call.ToolNames);
+        for (var attempt = 0; ; attempt++)
+        {
+            var payloadResult = BuildPayload(call.Model, call.Messages, call.Tools, call.Options);
+            if (payloadResult.IsFailure || payloadResult.Value is null)
+            {
+                return OperationResult<LlmConversationResponse>.Failure(payloadResult.Error ?? "Failed to build LLM payload.");
+            }
+
+            if (inWords)
+                AskForTheToolInWords(payloadResult.Value, call.Tools!, firm);
+
+            var reply = await call.Transport.SendAsync(new LlmWireRequest("LLM", "/chat/completions", payloadResult.Value, headers, call.Model), cancellationToken).ConfigureAwait(false);
+            if (reply.Body.IsFailure || reply.Body.Value is null)
+            {
+                if (forcesTool && !inWords && reply.WasBadRequest && AnthropicModelQuirks.IsForcedToolChoiceRejection(reply.Body.Error))
+                {
+                    call.Logger.LogWarning("Model {Model} rejects a forced tool choice ({Error}) — asking for the tool call in the prompt instead (tool_choice auto).", call.Model, reply.Body.Error);
+                    inWords = true;
+                    learned = true;
+                    continue;
+                }
+
+                return OperationResult<LlmConversationResponse>.Failure(reply.Body.Error ?? "LLM request failed.");
+            }
+
+            var result = ParseResponse(reply.Body.Value, call.ToolNames);
+            // Without a forced choice nothing makes the model call a tool: check, and ask once more, firmly.
+            if (inWords && !firm && result is { IsSuccess: true, Value.ToolCalls.Count: 0 } && attempt < 3)
+            {
+                call.Logger.LogWarning("Model {Model} answered without the tool call that was required (forced tool choice is not available to it) — asking once more, more firmly.", call.Model);
+                firm = true;
+                continue;
+            }
+
+            if (learned && result.IsSuccess)
+                AnthropicModelQuirks.RememberForcedToolChoiceRejected(call.Address, call.Model);
+            return result;
+        }
+    }
+
+    // tool_choice auto, and the last turn says the call is required (see AnthropicMessages.BuildRequiredToolInstruction).
+    private static void AskForTheToolInWords(Dictionary<string, object?> payload, IReadOnlyList<JsonObject> tools, bool firm)
+    {
+        payload["tool_choice"] = "auto";
+        var instruction = AnthropicMessages.BuildRequiredToolInstruction(tools.Select(LlmToolDefinitionJson.GetRequiredName).ToList(), firm);
+        if (payload["messages"] is List<Dictionary<string, object?>> messages)
+            messages.Add(new Dictionary<string, object?> { ["role"] = "user", ["content"] = instruction });
     }
 
     internal static OperationResult<Dictionary<string, object?>> BuildPayload(string model, IReadOnlyList<LlmChatMessage> messages, IReadOnlyList<JsonObject>? tools, LlmConversationOptions options)
@@ -137,6 +180,8 @@ public sealed class OpenAiChatCompletions : LlmApiGeneration
 
             foreach (var image in message.Images)
             {
+                if (!string.IsNullOrWhiteSpace(image.Label))
+                    blocks.Add(new Dictionary<string, object?> { ["type"] = "text", ["text"] = image.Label });
                 blocks.Add(new Dictionary<string, object?> { ["type"] = "image_url", ["image_url"] = new Dictionary<string, object?> { ["url"] = $"data:{image.MimeType};base64,{image.Base64Data}" } });
             }
 
@@ -247,12 +292,21 @@ public sealed class OpenAiChatCompletions : LlmApiGeneration
             var finishReason = firstChoice.TryGetProperty("finish_reason", out var finishReasonElement) ? finishReasonElement.GetString() ?? string.Empty : string.Empty;
 
             var tokensUsed = 0;
-            if (root.TryGetProperty("usage", out var usage) && usage.TryGetProperty("total_tokens", out var totalTokens))
+            var inputTokens = 0;
+            var outputTokens = 0;
+            var cachedTokens = 0;
+            if (root.TryGetProperty("usage", out var usage))
             {
-                tokensUsed = totalTokens.GetInt32();
+                inputTokens = usage.TryGetProperty("prompt_tokens", out var promptTokens) ? promptTokens.GetInt32() : 0;
+                outputTokens = usage.TryGetProperty("completion_tokens", out var completionTokens) ? completionTokens.GetInt32() : 0;
+                cachedTokens = usage.TryGetProperty("prompt_tokens_details", out var details) && details.ValueKind == JsonValueKind.Object && details.TryGetProperty("cached_tokens", out var cached) && cached.ValueKind == JsonValueKind.Number ? cached.GetInt32() : 0;
+                if (usage.TryGetProperty("total_tokens", out var totalTokens))
+                {
+                    tokensUsed = totalTokens.GetInt32();
+                }
             }
 
-            return OperationResult<LlmConversationResponse>.Success(new LlmConversationResponse(content, tokensUsed, finishReason, toolCalls, reasoningContent));
+            return OperationResult<LlmConversationResponse>.Success(new LlmConversationResponse(content, tokensUsed, finishReason, toolCalls, reasoningContent, CachedInputTokens: cachedTokens, InputTokens: inputTokens, OutputTokens: outputTokens));
         }
         catch (JsonException ex)
         {

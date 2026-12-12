@@ -21,7 +21,7 @@ public static class CommandParser
     {
         var operations = new List<BuilderOperation>();
         var lineNumber = 0;
-        foreach (var (rawLine, line0) in Statements(text ?? ""))
+        foreach (var (rawLine, line0) in Statements(Unescaped(text ?? "")))
         {
             lineNumber = line0;
             var line = rawLine.Trim();
@@ -35,6 +35,24 @@ public static class CommandParser
         }
 
         return (operations, operations.Count == 0 ? "There is no command in the text." : null);
+    }
+
+    /// <summary>
+    /// Text whose every quote is written with a backslash before it (<c>entity=\"Billing Assistant\"</c>): a model that writes
+    /// the commands inside JSON sometimes escapes them twice, and not one quote then opens a value. Text with a quote of its own
+    /// is left exactly as it came.
+    /// </summary>
+    private static string Unescaped(string text)
+    {
+        if (!text.Contains("\\\"", StringComparison.Ordinal))
+            return text;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == (char)34 && (i == 0 || text[i - 1] != (char)92))
+                return text;
+        }
+
+        return text.Replace("\\\"", "\"", StringComparison.Ordinal);
     }
 
     /// <summary>

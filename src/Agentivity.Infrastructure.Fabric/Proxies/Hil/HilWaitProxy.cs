@@ -217,8 +217,12 @@ internal sealed class HilWaitProxy : IAgentHilProxy
         // Without folding Data in here, the agent itself never sees the field values it asked
         // for: it only receives "Human responded: ", and everything downstream (its own reply,
         // and whatever of that reply later feeds the team summary) is working from nothing.
+        // Values given with their types: written as the edge to a model writes them, the images shown right after the answer.
+        var given = await HumanLoopHelper.PrepareAnswerValuesAsync(response, ct).ConfigureAwait(false);
         var responseText = response.ResponseText ?? string.Empty;
-        var dataText = response.Data is { Count: > 0 } responseData
+        var dataText = given?.Text is { Length: > 0 } valuesText
+            ? valuesText
+            : response.Data is { Count: > 0 } responseData
             ? string.Join("\n", responseData.Select(kv => $"- {kv.Key}: {kv.Value}"))
             : null;
         var toolResultContent = dataText is null
@@ -242,7 +246,7 @@ internal sealed class HilWaitProxy : IAgentHilProxy
         );
 
         var execution = new AgentToolExecution(toolCallId, "ask_human", "{}", toolResultContent, false, false);
-        return new HumanReviewResumeState([execution], [], null, null, null, null, 0);
+        return new HumanReviewResumeState([execution], [], null, null, null, null, 0, given?.Images is { Count: > 0 } images ? images : null);
     }
 
     /// <summary>

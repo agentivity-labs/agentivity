@@ -6,7 +6,7 @@ namespace Agentivity.Infrastructure.Templates;
 /// </summary>
 public interface ITemplateKnowledgeBaseSink
 {
-    /// <summary>Whether this installation reads that type of data source (the hosted edition does not read the server's files, for one).</summary>
+    /// <summary>Whether this installation reads that type of data source (one may not read the server's files, for one).</summary>
     bool Reads(string sourceType);
 
     /// <summary>

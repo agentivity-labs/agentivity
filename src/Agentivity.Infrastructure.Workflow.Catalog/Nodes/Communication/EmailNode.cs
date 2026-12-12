@@ -24,7 +24,7 @@ public sealed class EmailNode : ToolNode
 
         DefineMetadata(
             "Send Email",
-            "Sends an e-mail through an SMTP connection: one or several recipients, optional copies, plain text or HTML. Can answer an e-mail that was read, so that both show as one conversation.",
+            "Sends an e-mail through an SMTP connection: one or several recipients, optional copies, plain text or HTML, files attached. Can answer an e-mail that was read, so that both show as one conversation.",
             "communication",
             whenToUse: "To send a message to people outside the platform, or to answer an e-mail read with Read Emails. Not for asking a person something and waiting for the answer: use an interaction for that.",
             example: "to: {{read.from}}, subject: Re: {{read.subject}}, body: {{write.text}}, in_reply_to: {{read.message_id}}"
@@ -55,6 +55,7 @@ public sealed class EmailNode : ToolNode
             required: true
         );
         DefineInput("is_html", ArgumentType.Boolean, "Whether the body is HTML", false, ui: new ArgumentUiMetadata { Group = "Message", Order = 60 }, required: false);
+        DefineInput("attachments", ArgumentType.FilesRef, "Files sent with the e-mail: a PDF a step made (Create PDF), photos, an upload", ui: new ArgumentUiMetadata { Group = "Message", Order = 65 }, required: false);
         DefineInput("in_reply_to", ArgumentType.Text, "The message_id of the e-mail this one answers (from Read Emails or Get Email): both then show as one conversation", "", ui: new ArgumentUiMetadata { Group = "Conversation", Order = 70 }, required: false);
 
         DefineOutput("sent", ArgumentType.Boolean, "Whether the e-mail was handed to the server");
@@ -66,6 +67,7 @@ public sealed class EmailNode : ToolNode
     public override async ValueTask<NodeResult> ExecuteAsync(NodeConfig config, WorkflowRunServices services, CancellationToken cancellationToken = default)
     {
         ArgumentInputValues args = GetInputs(config);
+        var attachments = await EmailAttachments.ReadAsync(args.GetRaw("attachments"), EmailAttachments.Smtp, "the SMTP server", cancellationToken).ConfigureAwait(false);
 
         string messageId = await _sender
             .SendAsync(
@@ -78,7 +80,8 @@ public sealed class EmailNode : ToolNode
                     Cc: args.GetText("cc"),
                     Bcc: args.GetText("bcc"),
                     ReplyTo: args.GetText("reply_to"),
-                    InReplyTo: args.GetText("in_reply_to")
+                    InReplyTo: args.GetText("in_reply_to"),
+                    Attachments: attachments
                 ),
                 cancellationToken
             )

@@ -30,7 +30,7 @@ public sealed class FormsChannelNode : ResourceNode, IInteractionChannel, IHuman
         ClearOutputPorts();
         DefineResourceOutputPort("resource", "Channel", ResourcePortCategory.InteractionChannel, maxConnections: -1);
 
-        DefineInput("respondent", ArgumentType.Text, "Name or email of the person responding (for traceability in logs)", ui: new ArgumentUiMetadata { Group = "Channel", Order = 20 }, required: false);
+        DefineInput("respondent", ArgumentType.Text, "Who answers its questions: one or several people of the workspace by their email, separated by commas, or a value read from the data ({{ position.manager }}). Only they answer, the first answer wins. Empty: the person who started the conversation; or, when no one did (a schedule, a webhook), everyone in the space.", ui: new ArgumentUiMetadata { Group = "Channel", Order = 20 }, required: false);
         DefineInput("timeout_minutes", ArgumentType.Number, "Response timeout in minutes (0 = no timeout)", 0, ui: new ArgumentUiMetadata { Group = "Settings", Order = 30 }, required: false);
 
         DefineIcon(NodeIcon.Material(0xf1c1, "#5b55e8"));

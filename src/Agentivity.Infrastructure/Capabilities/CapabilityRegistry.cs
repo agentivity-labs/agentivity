@@ -404,7 +404,7 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
         {
             // Not ready: answer with words now, and get the index ready for the next search.
             if (_embedder is not null)
-                _ = Task.Run(() => PrepareSemanticAsync(CancellationToken.None), CancellationToken.None);
+                _ = Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Run("capabilities.index", () => PrepareSemanticAsync(CancellationToken.None), CancellationToken.None);
             return new CapabilitySearchResult("lexical", [.. lexical.Take(limit)], notReady);
         }
 

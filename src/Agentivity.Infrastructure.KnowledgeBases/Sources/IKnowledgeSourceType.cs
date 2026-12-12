@@ -24,7 +24,7 @@ public interface IKnowledgeSourceType
     /// <summary>Its icon in the Studio: a code point of the Material icons, as a connection template gives its own.</summary>
     int Icon { get; }
 
-    /// <summary>True when it reads the server's own files: left out of the hosted edition, where nobody but the platform has files there.</summary>
+    /// <summary>True when it reads the server's own files: left out where nobody but the platform has files there (<c>KnowledgeBases:ServerSources</c>).</summary>
     bool ReadsTheServer => false;
 
     /// <summary>

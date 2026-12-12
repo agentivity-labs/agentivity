@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Agentivity.Domain;
 using Agentivity.Domain.Common;
+using Agentivity.Infrastructure.Core.Llm.Usage;
 using Microsoft.Extensions.Logging;
 
 namespace Agentivity.Infrastructure.Core.Llm;
@@ -36,6 +38,9 @@ public abstract class LlmClient : ILlmClient
             LlmApiFlavor.Gemini => new GeminiLlmClient(httpClientFactory, baseUrl, apiKey, defaultModel, logger),
             _ => new OpenAiLlmClient(httpClientFactory, baseUrl, apiKey, defaultModel, logger),
         };
+
+    /// <summary>Takes note of each call, answered or not; none is counted without it.</summary>
+    public ILlmUsageMeter? Meter { get; set; }
 
     /// <summary>The provider, as messages name it.</summary>
     public abstract string ProviderName { get; }
@@ -88,8 +93,27 @@ public abstract class LlmClient : ILlmClient
         var model = modelOverride ?? _defaultModel;
         var generation = GenerationFor(model);
 
-        // A setting the model refuses is not sent, whoever set it (see LlmRefusedSettings).
-        var result = await LlmRefusedSettings.SendAsync(_address, model, options ?? new LlmConversationOptions(), opts => generation.SendAsync(new LlmApiCall(_transport, _address, _apiKey, model, messages, tools, opts, _logger), cancellationToken), _logger).ConfigureAwait(false);
+        var started = Stopwatch.GetTimestamp();
+        OperationResult<LlmConversationResponse> result;
+        try
+        {
+            // A setting the model refuses is not sent, whoever set it (see LlmRefusedSettings).
+            result = await LlmRefusedSettings.SendAsync(_address, model, options ?? new LlmConversationOptions(), opts => generation.SendAsync(new LlmApiCall(_transport, _address, _apiKey, model, messages, tools, opts, _logger), cancellationToken), _logger).ConfigureAwait(false);
+        }
+        // Decided from the token, not from the exception: a timeout is a cancellation too, and it is a call that failed.
+        catch (Exception thrown) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (Meter is { } failed)
+                await failed.RecordAsync(ProviderName, model, response: null, Stopwatch.GetElapsedTime(started), succeeded: false, thrown.Message).ConfigureAwait(false);
+            throw;
+        }
+
+        // The caller gave up, the model did not fail: whatever the layers below made of it, it is not counted and it stays a cancellation.
+        if (result.IsFailure)
+            cancellationToken.ThrowIfCancellationRequested();
+
+        if (Meter is { } meter)
+            await meter.RecordAsync(ProviderName, model, result.Value, Stopwatch.GetElapsedTime(started), result.IsSuccess, result.IsFailure ? result.Error : null).ConfigureAwait(false);
 
         // A truncated call is a deviation from what the caller asked for (it set max_tokens
         // expecting the whole answer to fit) — never let it pass through as a silent Success that

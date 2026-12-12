@@ -78,6 +78,9 @@ public sealed record AgentRunResult(string Response, string FinishReason, int Ex
     /// </summary>
     public string? OrchestrationAction { get; init; }
 
+    /// <summary>See <see cref="Agentivity.Infrastructure.Agentic.Agent.AgentRunState.OrchestrationActivity"/>.</summary>
+    public string? OrchestrationActivity { get; init; }
+
     /// <summary>
     /// Protocol-defined side information — see
     /// <see cref="Agentivity.Infrastructure.Agentic.Agent.AgentRunState.OrchestrationNotes"/>. Best-effort

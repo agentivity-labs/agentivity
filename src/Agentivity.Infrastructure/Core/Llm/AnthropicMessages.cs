@@ -246,7 +246,7 @@ public abstract class AnthropicMessages : LlmApiGeneration
             }
         }
 
-        ApplyPromptCache(payload, conversationMessages, tools, options);
+        ApplyPromptCache(payload, conversationMessages, tools, options, systemMessage?.StablePrefixLength);
 
         return OperationResult<Dictionary<string, object?>>.Success(payload);
     }
@@ -254,16 +254,19 @@ public abstract class AnthropicMessages : LlmApiGeneration
     /// <summary>
     /// Marks the stable start of the request for Anthropic's prompt cache: the instructions (which also covers the tools, that
     /// come first) and the last message (which covers the whole conversation so far). The next call of the same conversation
-    /// finds both and pays about a tenth for what it re-sends. A request too small to be cached is simply not cached by the
-    /// provider, so the marks are harmless there.
+    /// finds both and pays about a tenth for what it re-sends. When the instructions end with a part that changes between calls
+    /// (<paramref name="stablePrefixLength"/>: an agent's workspace, a team's summary of the conversation), the part before it
+    /// gets the mark: a team member's next turn, with a new summary, still reads the tools and its instructions from the
+    /// cache. A request too small to be cached is simply not cached by the provider, so the marks are harmless there.
     /// </summary>
-    internal static void ApplyPromptCache(Dictionary<string, object?> payload, List<Dictionary<string, object?>> conversationMessages, IReadOnlyList<JsonObject>? tools, LlmConversationOptions options)
+    internal static void ApplyPromptCache(Dictionary<string, object?> payload, List<Dictionary<string, object?>> conversationMessages, IReadOnlyList<JsonObject>? tools, LlmConversationOptions options, int? stablePrefixLength = null)
     {
         var enabled = options.PromptCache switch
         {
             LlmPromptCacheMode.Off => false,
-            LlmPromptCacheMode.On => true,
-            _ => tools is { Count: > 0 } || conversationMessages.Count >= 3,
+            LlmPromptCacheMode.On or LlmPromptCacheMode.InstructionsOnly => true,
+            // Instructions that say what stays the same are meant to be sent again.
+            _ => tools is { Count: > 0 } || conversationMessages.Count >= 3 || stablePrefixLength is > 0,
         };
         if (!enabled)
         {
@@ -274,10 +277,18 @@ public abstract class AnthropicMessages : LlmApiGeneration
 
         if (payload.TryGetValue("system", out var system) && system is string systemText && systemText.Length > 0)
         {
-            payload["system"] = new List<object> { new Dictionary<string, object?> { ["type"] = "text", ["text"] = systemText, ["cache_control"] = Mark() } };
+            // The changing part goes without a mark: within one turn, the mark on the last message covers it.
+            payload["system"] = stablePrefixLength is > 0 and var stable && stable < systemText.Length && systemText[stable..].Trim().Length > 0
+                ? new List<object>
+                {
+                    new Dictionary<string, object?> { ["type"] = "text", ["text"] = systemText[..stable], ["cache_control"] = Mark() },
+                    new Dictionary<string, object?> { ["type"] = "text", ["text"] = systemText[stable..].TrimStart() },
+                }
+                : new List<object> { new Dictionary<string, object?> { ["type"] = "text", ["text"] = systemText, ["cache_control"] = Mark() } };
         }
 
-        if (conversationMessages.Count == 0)
+        // Writing to the cache costs more than a plain call: a conversation no later call sends again is left unmarked.
+        if (conversationMessages.Count == 0 || options.PromptCache == LlmPromptCacheMode.InstructionsOnly)
         {
             return;
         }
@@ -380,6 +391,9 @@ public abstract class AnthropicMessages : LlmApiGeneration
             // Images before text is Anthropic's own recommendation for best comprehension.
             foreach (var image in message.Images)
             {
+                // Named just before it, when it has a name: the model can then say which image is which.
+                if (!string.IsNullOrWhiteSpace(image.Label))
+                    blocks.Add(new Dictionary<string, object?> { ["type"] = "text", ["text"] = image.Label });
                 blocks.Add(new Dictionary<string, object?> { ["type"] = "image", ["source"] = new Dictionary<string, object?> { ["type"] = "base64", ["media_type"] = image.MimeType, ["data"] = image.Base64Data } });
             }
 
@@ -501,12 +515,14 @@ public abstract class AnthropicMessages : LlmApiGeneration
             var stopReason = root.TryGetProperty("stop_reason", out var stopEl) ? stopEl.GetString() ?? string.Empty : string.Empty;
 
             var tokensUsed = 0;
+            var inputTokens = 0;
+            var outputTokens = 0;
             var cacheRead = 0;
             var cacheWrite = 0;
             if (root.TryGetProperty("usage", out var usage))
             {
-                var inputTokens = usage.TryGetProperty("input_tokens", out var inTok) ? inTok.GetInt32() : 0;
-                var outputTokens = usage.TryGetProperty("output_tokens", out var outTok) ? outTok.GetInt32() : 0;
+                inputTokens = usage.TryGetProperty("input_tokens", out var inTok) ? inTok.GetInt32() : 0;
+                outputTokens = usage.TryGetProperty("output_tokens", out var outTok) ? outTok.GetInt32() : 0;
 
                 // With the prompt cache, input_tokens counts only what was not served from it: the whole input is the three.
                 cacheRead = usage.TryGetProperty("cache_read_input_tokens", out var readTok) && readTok.ValueKind == JsonValueKind.Number ? readTok.GetInt32() : 0;
@@ -514,7 +530,7 @@ public abstract class AnthropicMessages : LlmApiGeneration
                 tokensUsed = inputTokens + outputTokens + cacheRead + cacheWrite;
             }
 
-            return OperationResult<LlmConversationResponse>.Success(new LlmConversationResponse(content, tokensUsed, stopReason, toolCalls, null, CachedInputTokens: cacheRead, CacheWriteTokens: cacheWrite));
+            return OperationResult<LlmConversationResponse>.Success(new LlmConversationResponse(content, tokensUsed, stopReason, toolCalls, null, CachedInputTokens: cacheRead, CacheWriteTokens: cacheWrite, InputTokens: inputTokens + cacheRead + cacheWrite, OutputTokens: outputTokens));
         }
         catch (JsonException ex)
         {

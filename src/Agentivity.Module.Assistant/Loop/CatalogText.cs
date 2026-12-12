@@ -14,7 +14,8 @@ public static class CatalogText
 {
     public static string Build(CapabilitySnapshot platform, int maxDetailed)
     {
-        var nodes = platform.List(CapabilityKinds.Node).OrderBy(n => n.Category, StringComparer.Ordinal).ThenBy(n => n.Id, StringComparer.Ordinal).ToList();
+        // What gives an agent an application is not written as a type: the agent says the application in "apps" (see Apps).
+        var nodes = platform.List(CapabilityKinds.Node).Where(n => n.Details["app"]?["role"]?.GetValue<string>() != AppRoles.AgentTool).OrderBy(n => n.Category, StringComparer.Ordinal).ThenBy(n => n.Id, StringComparer.Ordinal).ToList();
         if (nodes.Count == 0)
             return "";
 
@@ -36,6 +37,38 @@ public static class CatalogText
             sb.Append(node.Id).Append(" | ").Append(CapabilitySnapshot.Summary(node));
             if (detailed)
                 AppendDetails(sb, node.Details);
+            sb.AppendLine();
+        }
+
+        return sb.ToString() + Apps(platform);
+    }
+
+    /// <summary>
+    /// The applications, one line each: what they hold (the first word of their operations), whether an agent can use them and
+    /// how, their workflow step, and what they can start. An agent is given an application by its name, never by a type.
+    /// </summary>
+    public static string Apps(CapabilitySnapshot platform)
+    {
+        var apps = CapabilityApps.Of(platform);
+        if (apps.Count == 0)
+            return "";
+
+        var sb = new StringBuilder();
+        sb.AppendLine("APPS: name | what it holds | for an agent | workflow step | what it can start");
+        foreach (var app in apps)
+        {
+            var holds = app.Operations.Select(o => o.Key.Split('.')[0]).Distinct(StringComparer.OrdinalIgnoreCase);
+            var agent = app.ForAnAgent switch
+            {
+                null => "no",
+                { Role: AppRoles.Channel } => "yes, and it can ask people there",
+                _ => "yes",
+            };
+            sb.Append(app.Name).Append(" | ").Append(string.Join(", ", holds)).Append(" | agent: ").Append(agent);
+            if (app.Steps.Count > 0)
+                sb.Append(" | step: ").Append(string.Join(", ", app.Steps));
+            if (app.Triggers.Count > 0)
+                sb.Append(" | starts on: ").Append(string.Join(", ", app.Triggers.Select(t => t.Key)));
             sb.AppendLine();
         }
 

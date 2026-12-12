@@ -11,6 +11,7 @@ namespace Agentivity.Infrastructure.Workflows.Nodes;
 /// - bool (Boolean)
 /// - ImageRef (ImageRef)
 /// - WorkflowImagesRef (ImagesRef)
+/// - FileRef (FileRef), IReadOnlyList&lt;FileRef&gt; (FilesRef)
 /// - IReadOnlyList&lt;string&gt; (TextList)
 /// </summary>
 public sealed class NodeResult : IDictionary<string, object?>
@@ -75,6 +76,29 @@ public sealed class NodeResult : IDictionary<string, object?>
         return this;
     }
 
+    /// <summary>An image given as a file: kept as the <see cref="ImageRef"/> the image inputs read. A file that is not an image is refused.</summary>
+    public NodeResult AddImageRef(string key, FileRef? value)
+    {
+        if (value is { IsImage: false })
+            throw new InvalidOperationException($"Output '{key}' is an image, and the file '{value.Name ?? value.Id}' is not one ({value.MimeType}).");
+        _values[key] = value?.ToImageRef();
+        return this;
+    }
+
+    // ── ArgumentType.FileRef ──
+    public NodeResult AddFileRef(string key, FileRef? value)
+    {
+        _values[key] = value;
+        return this;
+    }
+
+    // ── ArgumentType.FilesRef ──
+    public NodeResult AddFilesRef(string key, IReadOnlyList<FileRef>? value)
+    {
+        _values[key] = value;
+        return this;
+    }
+
     // ── ArgumentType.AudioRef ──
     public NodeResult AddAudioRef(string key, AudioRef? value)
     {
@@ -118,7 +142,7 @@ public sealed class NodeResult : IDictionary<string, object?>
 
     private void ValidateAndAdd(string key, object? value)
     {
-        if (value is null or string or int or long or double or decimal or bool or ImageRef or WorkflowImagesRef or IReadOnlyList<string>)
+        if (value is null or string or int or long or double or decimal or bool or ImageRef or WorkflowImagesRef or IReadOnlyList<string> or FileRef or IReadOnlyList<FileRef>)
         {
             _values[key] = value;
             return;
@@ -126,7 +150,7 @@ public sealed class NodeResult : IDictionary<string, object?>
 
         throw new InvalidOperationException(
             $"Invalid output type '{value.GetType().Name}' for key '{key}'. "
-                + "Node outputs must be: string, int, long, double, decimal, bool, IReadOnlyList<string>, ImageRef, or WorkflowImagesRef. "
+                + "Node outputs must be: string, int, long, double, decimal, bool, IReadOnlyList<string>, ImageRef, WorkflowImagesRef, FileRef or IReadOnlyList<FileRef>. "
                 + "Structured data (JSON objects/arrays) must be serialized to string via JsonSerializer.Serialize()."
         );
     }

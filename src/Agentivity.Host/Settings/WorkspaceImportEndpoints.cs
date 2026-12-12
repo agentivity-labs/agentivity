@@ -14,7 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Agentivity.Host.Settings;
 
 /// <summary>
-/// An export (WorkspaceExportEndpoints) brought into an empty workspace, by its owner: from Community to a hosted plan, or back.
+/// An export (WorkspaceExportEndpoints) brought into an empty workspace, by its owner: from one installation to another.
 /// Everything made comes back with its ids (what refers to what still holds), in its space and its folder: workflows, agents,
 /// teams, prompts, data tables and their rows, what the workflows keep, the spaces; the knowledge bases, which then read their
 /// sources again (their passages are not in the export: they are made again where they are read). The credentials come back

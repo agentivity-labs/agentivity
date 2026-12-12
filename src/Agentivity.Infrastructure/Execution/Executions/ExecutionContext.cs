@@ -64,8 +64,23 @@ public sealed class ExecutionContext : IRecordConvertible<ExecutionRecord>
 
     public string Input { get; set; } = string.Empty;
 
-    /// <summary>"active" | "paused" | "completed" | "failed".</summary>
+    /// <summary>"active" | "paused" | "completed" | "failed" | "cancelled" | "closed".</summary>
     public string State { get; set; } = "active";
+
+    /// <summary>What an ended run leaves open: a message goes on in a new run. Only closing ends a conversation, on purpose.</summary>
+    public const string Closed = "closed";
+
+    /// <summary>
+    /// Whether an execution in this state may still wait for an answer: going on, or paused. A question of one completed, failed,
+    /// cancelled or closed waits for no one (nothing would take its answer up), whatever its request still says.
+    /// </summary>
+    public static bool MayWait(string? state) => string.Equals(state, "active", StringComparison.OrdinalIgnoreCase) || string.Equals(state, "paused", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True when the work going on is already counted in the month (see <see cref="ExecutionJobs"/>): the first job always is.</summary>
+    public bool JobCounted { get; private set; } = true;
+
+    /// <summary>Messages of the person since the last job declared finished.</summary>
+    public int MessagesSinceJob { get; private set; }
 
     public string? CurrentRunId { get; set; }
     public List<string> RunIds { get; } = [];
@@ -79,6 +94,41 @@ public sealed class ExecutionContext : IRecordConvertible<ExecutionRecord>
 
     /// <summary>Who started it: seeded once, with its entity (see <see cref="AttachRun"/>); its runs, children included, run as them.</summary>
     public Agentivity.Infrastructure.Identity.Caller? StartedBy { get; private set; }
+
+    private readonly List<Agentivity.Infrastructure.Identity.ExecutionParticipant> _participants = [];
+
+    /// <summary>The people it is shared with, besides who started it (see <see cref="Agentivity.Infrastructure.Identity.ExecutionOwnership"/>).</summary>
+    public IReadOnlyList<Agentivity.Infrastructure.Identity.ExecutionParticipant> Participants
+    {
+        get
+        {
+            lock (_gate)
+                return [.. _participants];
+        }
+    }
+
+    /// <summary>Shares it with a person, or changes what they may do in it: they are there once.</summary>
+    public void Share(Agentivity.Infrastructure.Identity.ExecutionParticipant participant)
+    {
+        lock (_gate)
+        {
+            _participants.RemoveAll(p => p.PersonId == participant.PersonId);
+            _participants.Add(participant with { AskedTo = false });
+            UpdatedAt = DateTimeOffset.UtcNow;
+        }
+    }
+
+    /// <summary>No longer shared with the person; false when it was not.</summary>
+    public bool Unshare(string personId)
+    {
+        lock (_gate)
+        {
+            if (_participants.RemoveAll(p => p.PersonId == personId) == 0)
+                return false;
+            UpdatedAt = DateTimeOffset.UtcNow;
+            return true;
+        }
+    }
 
     /// <summary>The space it belongs to: the space of what it runs.</summary>
     public string SpaceId { get; private set; } = Agentivity.Infrastructure.Storage.Workspace.WorkspaceSpaces.Default;
@@ -106,6 +156,68 @@ public sealed class ExecutionContext : IRecordConvertible<ExecutionRecord>
         {
             if (string.IsNullOrEmpty(EntityId) && !string.IsNullOrWhiteSpace(spaceId))
                 SpaceId = spaceId;
+        }
+    }
+
+    private readonly List<Agentivity.Domain.Arguments.FileRef> _files = [];
+
+    /// <summary>
+    /// The files given to it, in the order they came (the photos of its messages, the files a workflow starts with): what each agent
+    /// of a team is given with the request, and what may be read by whoever may see it.
+    /// </summary>
+    public IReadOnlyList<Agentivity.Domain.Arguments.FileRef> Files
+    {
+        get
+        {
+            lock (_gate)
+                return [.. _files];
+        }
+    }
+
+    /// <summary>Notes files given to it; a file it already has is not noted twice.</summary>
+    public void AddFiles(IEnumerable<Agentivity.Domain.Arguments.FileRef> files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        lock (_gate)
+        {
+            foreach (var file in files)
+            {
+                if (!_files.Any(f => string.Equals(f.Id, file.Id, StringComparison.OrdinalIgnoreCase)))
+                    _files.Add(file);
+            }
+            UpdatedAt = DateTimeOffset.UtcNow;
+        }
+    }
+
+    private readonly List<Agentivity.Domain.Arguments.NamedValue> _values = [];
+
+    /// <summary>
+    /// The values given to it with their types, in the order they came (what a person gave in answer to a question, the values a
+    /// message came with): what each agent of a team is given as they are, a photo shown, a number a number.
+    /// </summary>
+    public Agentivity.Domain.Arguments.TypedValues Values
+    {
+        get
+        {
+            lock (_gate)
+                return new([.. _values]);
+        }
+    }
+
+    /// <summary>Notes values given to it; a value under a name it already has comes next to it under the name numbered ("photo-2").</summary>
+    public void AddValues(Agentivity.Domain.Arguments.TypedValues values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        lock (_gate)
+        {
+            foreach (var value in values)
+            {
+                var name = value.Name;
+                for (var n = 2; _values.Any(v => string.Equals(v.Name, name, StringComparison.OrdinalIgnoreCase)); n++)
+                    name = $"{value.Name}-{n}";
+                _values.Add(value with { Name = name });
+            }
+            UpdatedAt = DateTimeOffset.UtcNow;
         }
     }
 
@@ -163,6 +275,56 @@ public sealed class ExecutionContext : IRecordConvertible<ExecutionRecord>
             Agentivity.Domain.Run.RunStatus.Cancelled => "cancelled",
             _ => "failed",
         };
+
+    private bool _turnHeld;
+
+    /// <summary>A message takes the next turn, while it is checked and started. False when another one holds it. Not saved: it lasts a request.</summary>
+    public bool TryHoldTurn()
+    {
+        lock (_gate)
+        {
+            if (_turnHeld)
+                return false;
+            _turnHeld = true;
+            return true;
+        }
+    }
+
+    /// <summary>The turn has started, or was refused: its run now says where it stands.</summary>
+    public void ReleaseTurn()
+    {
+        lock (_gate)
+            _turnHeld = false;
+    }
+
+    /// <summary>A message of the person goes in. True when it passes the cap of <see cref="ExecutionJobs.MessagesPerJob"/> with no job declared: one more job to count.</summary>
+    public bool NoteMessage()
+    {
+        lock (_gate)
+        {
+            if (MessagesSinceJob >= ExecutionJobs.MessagesPerJob)
+            {
+                MessagesSinceJob = 1;
+                JobCounted = true;
+                return true;
+            }
+
+            MessagesSinceJob++;
+            return false;
+        }
+    }
+
+    /// <summary>A job is finished. True when it was not counted yet: the work after it counts at its own finish.</summary>
+    public bool NoteJobFinished()
+    {
+        lock (_gate)
+        {
+            var toCount = !JobCounted;
+            JobCounted = false;
+            MessagesSinceJob = 0;
+            return toCount;
+        }
+    }
 
     /// <summary>Thread-safe state transition ("active" | "paused" | "completed" | "failed" | "cancelled"). Stamps <see cref="UpdatedAt"/>.</summary>
     public void SetState(string state)
@@ -248,8 +410,13 @@ public sealed class ExecutionContext : IRecordConvertible<ExecutionRecord>
                 StreamId = StreamId,
                 InteractionThreadId = InteractionThreadId,
                 StartedBy = StartedBy,
+                Participants = [.. _participants],
                 SpaceId = SpaceId,
                 Origin = Origin,
+                Files = [.. _files],
+                Values = _values.Count == 0 ? null : new([.. _values]),
+                JobCounted = JobCounted,
+                MessagesSinceJob = MessagesSinceJob,
                 CreatedAt = CreatedAt,
                 UpdatedAt = UpdatedAt,
             };
@@ -271,7 +438,12 @@ public sealed class ExecutionContext : IRecordConvertible<ExecutionRecord>
         ctx.RunIds.AddRange(r.RunIds);
         ctx.InteractionThreadId = r.InteractionThreadId;
         ctx.StartedBy = r.StartedBy;
+        ctx._participants.AddRange(r.Participants ?? []);
         ctx.Origin = r.Origin;
+        ctx._files.AddRange(r.Files ?? []);
+        ctx._values.AddRange(r.Values ?? Agentivity.Domain.Arguments.TypedValues.Empty);
+        ctx.JobCounted = r.JobCounted;
+        ctx.MessagesSinceJob = r.MessagesSinceJob;
         ctx.SpaceId = string.IsNullOrWhiteSpace(r.SpaceId) ? Agentivity.Infrastructure.Storage.Workspace.WorkspaceSpaces.Default : r.SpaceId;
         ctx.CreatedAt = r.CreatedAt;
         ctx.UpdatedAt = r.UpdatedAt;

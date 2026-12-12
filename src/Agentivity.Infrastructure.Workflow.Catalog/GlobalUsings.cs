@@ -11,5 +11,6 @@ global using DebugTraceItem = Agentivity.Domain.Run.DebugTraceItem;
 global using DebugTraceStatus = Agentivity.Domain.Run.DebugTraceStatus;
 global using ImageRef = Agentivity.Domain.Arguments.ImageRef;
 global using AudioRef = Agentivity.Domain.Arguments.AudioRef;
+global using FileRef = Agentivity.Domain.Arguments.FileRef;
 global using InputUiMetadata = Agentivity.Domain.Arguments.ArgumentUiMetadata;
 global using WorkflowImagesRef = Agentivity.Domain.Arguments.WorkflowImagesRef;

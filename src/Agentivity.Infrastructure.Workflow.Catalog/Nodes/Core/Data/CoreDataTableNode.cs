@@ -65,7 +65,7 @@ public sealed class CoreDataTableNode : ToolNode
         DefineInput(
             "id",
             ArgumentType.Number,
-            "Row ID for update/delete/find",
+            "Row ID: needed for update, delete and find (a select or a query takes none)",
             ui: new ArgumentUiMetadata
             {
                 Group = "Selection",
@@ -73,7 +73,7 @@ public sealed class CoreDataTableNode : ToolNode
                 Min = 1,
                 Step = 1,
             },
-            required: true
+            required: false
         );
         DefineInput(
             "where",

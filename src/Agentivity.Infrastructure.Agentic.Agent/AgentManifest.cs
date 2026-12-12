@@ -1,3 +1,4 @@
+using Agentivity.Infrastructure.AgUi;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Agentivity.Domain.Arguments;
@@ -35,6 +36,9 @@ public sealed class AgentManifest : IAgentManifest
     private readonly AgentRunState _state;
     private readonly AgentRunServices _ports;
     private readonly RunContext? _runContext;
+
+    // Turn-conclusion calls the model made on its own turn, where that tool is never offered (see RunMainTurnAsync).
+    private readonly HashSet<LlmToolCall> _ownTurnConclusionCalls = new(ReferenceEqualityComparer.Instance);
 
     public AgentManifest(AgentHost agentHost, AgenticModeCapabilities capabilities, AgentConfig config, AgentRunState state, HumanReviewResumeState resumeState, AgentRunServices ports, RunContext? runContext = null, ExecutionCorrelationContext? correlation = null)
     {
@@ -108,11 +112,27 @@ public sealed class AgentManifest : IAgentManifest
     /// in one place (<see cref="Steps.Implementations.MainTurnStep.BuildOptions"/>) rather than
     /// copied per runtime.
     /// </summary>
-    public ValueTask<LlmConversationResponse> RunMainTurnAsync(IReadOnlyList<JsonObject>? tools, bool allowParallelToolCalls, CancellationToken cancellationToken)
+    /// <para>
+    /// A call to the turn-conclusion tool in this turn's response is remembered: that tool is never
+    /// offered here, yet a model may still call it, copying the calls the decision step left in its
+    /// history. Such a call carries no reply (the delivered text only ever comes from the decision
+    /// step's draft), so <see cref="ExecuteToolsCoreAsync"/> answers it as a tool that is not
+    /// available instead of ending the turn with nothing to say.
+    /// </para>
+    public async ValueTask<LlmConversationResponse> RunMainTurnAsync(IReadOnlyList<JsonObject>? tools, bool allowParallelToolCalls, CancellationToken cancellationToken)
     {
         var step = new Steps.Implementations.MainTurnStep(tools, allowParallelToolCalls);
         var context = new Steps.AgentStepContext(_config, _state, iteration: 0, _runContext);
-        return step.ExecuteAsync(context, InvokeLlmAsync, cancellationToken);
+        var response = await step.ExecuteAsync(context, InvokeLlmAsync, cancellationToken).ConfigureAwait(false);
+
+        if (_config.TurnConclusionTool is { } conclusionTool)
+        {
+            var conclusionToolName = LlmToolDefinitionJson.GetRequiredName(conclusionTool.Definition);
+            foreach (var toolCall in response.ToolCalls.Where(tc => string.Equals(tc.Name, conclusionToolName, StringComparison.OrdinalIgnoreCase)))
+                _ownTurnConclusionCalls.Add(toolCall);
+        }
+
+        return response;
     }
 
     public async ValueTask RunSummaryIfDueAsync(CancellationToken cancellationToken)
@@ -177,14 +197,28 @@ public sealed class AgentManifest : IAgentManifest
             // or — team members only — a real handoff target) natively, with no tool-port wiring
             // (mirrors the HIL dispatch below). Matched by name against _config.RoutingToolDefinition
             // rather than _config.ToolDefinitions: this tool is deliberately never offered on the
-            // agent's own turn (see IAgentToolsProxy.GetRoutingToolDefinition) — it only ever appears
-            // here because a forced follow-up call (ResolveTurnConclusionAsync) produced this exact
-            // call. Checked BEFORE the hallucinated-tool-name guard below: since this tool is
-            // deliberately absent from _config.ToolDefinitions/knownToolNames, that guard would
-            // otherwise reject every conclusion call as an unknown tool.
+            // agent's own turn (see IAgentToolsProxy.GetRoutingToolDefinition) — it is honoured only
+            // when a forced follow-up call (ResolveTurnConclusionAsync) produced it. Checked BEFORE
+            // the hallucinated-tool-name guard below: since this tool is deliberately absent from
+            // _config.ToolDefinitions/knownToolNames, that guard would otherwise reject every
+            // conclusion call as an unknown tool.
             var turnConclusionTool = _config.TurnConclusionTool is { } conclusionDef && string.Equals(LlmToolDefinitionJson.GetRequiredName(conclusionDef.Definition), toolCall.Name, StringComparison.OrdinalIgnoreCase) ? conclusionDef : null;
             if (turnConclusionTool is not null)
             {
+                // Called on the agent's own turn, where it was not offered (see RunMainTurnAsync): honouring it
+                // ended the turn with the draft, which is empty there. Confirmed on a Trip Manager: after the
+                // traveler's answer it updated the trip, then called agent_next_step 'done' with no text, and
+                // the run failed with "AI Node did not produce a final response". Answered instead, so the
+                // agent writes its reply and is then asked what happens next.
+                if (_ownTurnConclusionCalls.Remove(toolCall))
+                {
+                    var refused = new AgentToolExecution(toolCall.Id, toolCall.Name, toolCall.ArgumentsJson, $"'{toolCall.Name}' is not available in your turn. Write your reply in plain text; once it ends, you are asked what happens next.", true, false);
+                    executions.Add(refused);
+                    messages.Add(new LlmChatMessage("tool", SanitizeObservation(refused.ResultContent), ToolCallId: toolCall.Id));
+                    TraceToolExecution(iteration, refused);
+                    continue;
+                }
+
                 await DispatchRoutingToolCallAsync(toolCall, turnConclusionTool, messages, executions, iteration, cancellationToken).ConfigureAwait(false);
                 continue;
             }
@@ -229,6 +263,19 @@ public sealed class AgentManifest : IAgentManifest
                     executions.Add(invalidExecution);
                     messages.Add(new LlmChatMessage("tool", SanitizeObservation(invalidExecution.ResultContent), ToolCallId: toolCall.Id));
                     TraceToolExecution(iteration, invalidExecution);
+                    continue;
+                }
+
+                // What it sends a person is checked against the shapes its own tool offers: a card whose values do not fit draws an
+                // empty shell (three blank choices for options written as plain texts), and a card that waits for an answer, sent
+                // without waiting, leaves the person's click nowhere. Said as a tool result, the agent reads what it wrote and
+                // corrects itself on its next turn — the same wherever it runs: alone, in a workflow or in a team.
+                if (WidgetContentProblem(humanLoopDef!, toolCall.ArgumentsJson, pendingReview.Operation) is { } contentProblem)
+                {
+                    var refusedExecution = new AgentToolExecution(toolCall.Id, toolCall.Name, toolCall.ArgumentsJson, $"Invalid '{toolCall.Name}' call: {contentProblem} Nothing was shown to the person; send it again, corrected.", true, false);
+                    executions.Add(refusedExecution);
+                    messages.Add(new LlmChatMessage("tool", SanitizeObservation(refusedExecution.ResultContent), ToolCallId: toolCall.Id));
+                    TraceToolExecution(iteration, refusedExecution);
                     continue;
                 }
 
@@ -324,9 +371,15 @@ public sealed class AgentManifest : IAgentManifest
             // Any exception that is not a cancellation propagates immediately — the tool
             // has thrown unexpectedly and the agent must stop. The exception message is
             // recorded in the trace before re-throwing so post-mortem debugging is possible.
+            // How long the tool took and whether it answered, for the trace of the execution (a result reused from the session cost nothing).
+            var toolStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 var execution = await runtimePort.ExecuteToolCallAsync(_state.SessionContext, _config.ReusableToolNames, toolCall, cancellationToken).ConfigureAwait(false);
+                if (!execution.ReusedFromToolState)
+                    await Agentivity.Infrastructure.Core.Llm.Usage.TraceSpans.NoteAsync(
+                        Agentivity.Infrastructure.Core.Llm.Usage.TraceSpans.Tool, toolCall.Name, null, System.Diagnostics.Stopwatch.GetElapsedTime(toolStarted), !execution.IsError,
+                        execution.IsError ? execution.FailedReason ?? execution.ResultContent : null).ConfigureAwait(false);
 
                 // STORY-0422.4 — Post-call validation: empty/null or business-error responses
                 // are surfaced as structured observations rather than silently forwarded.
@@ -340,6 +393,16 @@ public sealed class AgentManifest : IAgentManifest
             {
                 throw;
             }
+            catch (WorkflowWaitException waiting)
+            {
+                // Not a failure: what the tool called waits (a workflow that asks a person). The turn waits with it, as for a question
+                // it asks itself (ask_human). The calls it stops on are kept with its run and made again when it goes on (AgentHost).
+                _state.WaitingToolCalls = [.. toolCalls.Skip(i).Select(c => new AgentPendingToolCall(c.Id, c.Name, c.ArgumentsJson))];
+                _state.Status = ExecutableStatus.WaitingFor;
+                _state.WaitingForToken = waiting.WaitingForToken;
+                _state.IsRunning = false;
+                continue;
+            }
             catch (AgentDegradedException)
             {
                 // Already a structured degraded signal — propagate as-is.
@@ -347,6 +410,8 @@ public sealed class AgentManifest : IAgentManifest
             }
             catch (Exception ex)
             {
+                await Agentivity.Infrastructure.Core.Llm.Usage.TraceSpans.NoteAsync(
+                    Agentivity.Infrastructure.Core.Llm.Usage.TraceSpans.Tool, toolCall.Name, null, System.Diagnostics.Stopwatch.GetElapsedTime(toolStarted), false, ex.Message).ConfigureAwait(false);
                 // Trace the failure for diagnostics, then surface as a degraded result
                 // so the user receives a readable explanation instead of a raw stack trace.
                 var observation = ToolFailureObservationFormatter.FormatException(toolCall.Name, ex);
@@ -378,8 +443,8 @@ public sealed class AgentManifest : IAgentManifest
 
     /// <summary>
     /// Records the agent's chosen turn-conclusion outcome — done, needs_input, or (team members
-    /// only) a real handoff target — from an <c>agent_next_step</c> call, whether it came from the
-    /// model's own turn or the decision step in <see cref="ResolveTurnConclusionAsync"/>. The
+    /// only) a real handoff target — from an <c>agent_next_step</c> call made by the decision step
+    /// (<see cref="ResolveTurnConclusionAsync"/>, or after delivered sends). The
     /// delivered text is always <see cref="AgentRunState.PendingTurnDraft"/> — the tool's schema
     /// has no text field of its own, so there is only ever one possible source.
     /// </summary>
@@ -431,6 +496,9 @@ public sealed class AgentManifest : IAgentManifest
                     _state.OrchestrationHint = outcome.Target;
                 if (outcome.Action is not null)
                     _state.OrchestrationAction = outcome.Action;
+                if (outcome.Activity is not null)
+                    _state.OrchestrationActivity = outcome.Activity;
+                _state.JobFinished = outcome.JobFinished;
                 break;
         }
     }
@@ -542,14 +610,14 @@ public sealed class AgentManifest : IAgentManifest
 
     public async ValueTask PersistAgentStateAsync(CancellationToken cancellationToken)
     {
-        // Workflow checkpoint (node-level persistence via AgentRunServices.Checkpoint delegate).
-        if (_ports.Checkpoint is { } ck)
-            await ck(cancellationToken).ConfigureAwait(false);
-
-        // Session checkpoint — persists current messages so a crash/HIL can resume from here.
-        // IRunSessionPort is the contracts-layer base; IAgentSessionPort is the full port with CheckpointAsync.
+        // Session checkpoint first — persists current messages so a crash, a person's answer or a durable pause takes it up
+        // from here. IRunSessionPort is the contracts-layer base; IAgentSessionPort is the full port with CheckpointAsync.
         if (_runContext?.Session is IAgentSessionPort sessionPort)
             await sessionPort.CheckpointAsync(_state.Messages, _state.SessionContext.TranscriptUpToIndex, cancellationToken).ConfigureAwait(false);
+
+        // Then the run's checkpoint (via AgentRunServices.Checkpoint): where a pause or a cancellation stops it, what it did saved.
+        if (_ports.Checkpoint is { } ck)
+            await ck(cancellationToken).ConfigureAwait(false);
     }
 
     public void SetScratchpad<T>(string key, T data)
@@ -657,7 +725,14 @@ public sealed class AgentManifest : IAgentManifest
         // internal reasoning ("thinking aloud", common with small models) and must never surface
         // as a chat message a second time.
         if (_state.OrchestrationHint is not null || _state.HandoffMessage is not null)
-            return new AgentRunResult(_state.HandoffMessage ?? string.Empty, finishReason, executedIterations);
+        {
+            // The text still goes out as this turn's answer, so the final-response guardrails apply to it exactly as they do to
+            // a plain-text ending. They used to be skipped here, and since the conclusion tool is how a reasoning agent
+            // normally ends its turn, a rewrite guardrail declared on an agent was in practice applied to almost nothing: the
+            // workflow validated, the guardrail matched nothing to show, and the next step read the untouched answer.
+            var handedOver = await ApplyGuardrailsAsync(AgentGuardrailContext.FinalResponse, _state.HandoffMessage ?? string.Empty, cancellationToken).ConfigureAwait(false);
+            return new AgentRunResult(handedOver, finishReason, executedIterations);
+        }
 
         if (_state.Status == ExecutableStatus.WaitingFor)
             return new AgentRunResult(string.Empty, finishReason, executedIterations);
@@ -772,8 +847,10 @@ public sealed class AgentManifest : IAgentManifest
         // The decision step must see the reply it's being asked about — add it now rather than
         // waiting for TryFinalizeTurnAsync (which only runs after this call returns, once with
         // the decision step's own response, never with this original one).
-        var draft = response.Content!.Trim();
-        AddMessage(new LlmChatMessage("assistant", draft));
+        var draft = (response.Content ?? string.Empty).Trim();
+        // A turn that ends with nothing to add after its sends has no reply to show the decision: a provider refuses an empty message.
+        if (draft.Length > 0)
+            AddMessage(new LlmChatMessage("assistant", draft));
 
         context = new Steps.AgentStepContext(_config, _state, iteration, _runContext) { TurnResponse = response, MainTurnDraft = draft };
         return await DecisionStep.ExecuteAsync(context, InvokeLlmAsync, cancellationToken).ConfigureAwait(false);
@@ -1137,4 +1214,29 @@ public sealed class AgentManifest : IAgentManifest
         public ValueTask EmitAsync<TEvent>(TEvent payload, string stepId, CancellationToken cancellationToken = default)
             where TEvent : class, IAgentTelemetryEvent => telemetry.EmitAsync(eventName: typeof(TEvent).Name, payload: payload, stepId: stepId, ct: cancellationToken);
     }
+    /// <summary>
+    /// What is wrong with the content of a human-loop tool call, in words for the model, or null. The shapes come from the tool's
+    /// own schema, so nothing has to be kept in step with the widget catalogue.
+    /// </summary>
+    private static string? WidgetContentProblem(JsonObject humanLoopToolDefinition, string argumentsJson, HumanInteractionOperation operation)
+    {
+        try
+        {
+            using var arguments = JsonDocument.Parse(argumentsJson);
+            var blocks = AgUiWidgetContentCheck.BlocksOf(arguments.RootElement);
+            if (blocks.Count == 0)
+                return null;
+
+            var schema = humanLoopToolDefinition["input_schema"] ?? humanLoopToolDefinition["inputSchema"] ?? humanLoopToolDefinition["parameters"];
+            if (schema is null)
+                return null;
+            using var shapes = JsonDocument.Parse(schema.ToJsonString());
+            return AgUiWidgetContentCheck.Problem(blocks, AgUiWidgetContentCheck.WidgetsOf(shapes.RootElement), operation == HumanInteractionOperation.SendAndWait);
+        }
+        catch (JsonException)
+        {
+            return null; // Arguments that are not readable JSON are refused by the checks that read them.
+        }
+    }
+
 }

@@ -29,6 +29,17 @@ public sealed class StandaloneAgentResumableEngine(
 {
     public string Kind => "agent";
 
+    // Paused, an agent at the top of its execution stops between two of its rounds, its conversation saved, and goes on with it
+    // when taken up again. An agent called by a team or a workflow is a step in progress of its caller: it ends its turn.
+    public bool SuspendsOnRequest => true;
+
+    public ValueTask SuspendAsync(RunContext run, CancellationToken ct)
+    {
+        if (run.ParentRunId is null)
+            run.Control?.RequestSuspend();
+        return ValueTask.CompletedTask;
+    }
+
     public async ValueTask<Task> ReenterAsync(RunContext run, InteractionResponse? response, CancellationToken ct)
     {
         // A resume runs as the execution did: a closed box in its own space, whatever the spaces of who answered.
@@ -41,6 +52,11 @@ public sealed class StandaloneAgentResumableEngine(
         }
         var progress = AgentProgress.FromRecord(payload);
 
+        // After a durable pause it goes on with its conversation; a fresh control, so that it can be paused again.
+        run.GoesOnFromPause = run.Status == RunStatus.Paused;
+        if (run.Control is null || run.Control.SuspendRequested)
+            run.Control = new RunControl();
+
         var agentResult = await catalogue.GetAgentAsync(agentId, ct).ConfigureAwait(false);
         if (!agentResult.IsSuccess || agentResult.Value is null)
         {
@@ -48,23 +64,50 @@ public sealed class StandaloneAgentResumableEngine(
             return Task.CompletedTask;
         }
 
+        // Running again until it settles: its inspector and the count of executions going on at once read it.
+        run.SetStatus(RunStatus.Running);
+        if (runRepository is not null)
+            await runRepository.AddAsync(run, ct).ConfigureAwait(false);
+
         var args = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["input"] = progress.Input };
         var executionId = run.Execution.ExecutionId;
         var streamId = run.Execution.StreamId;
         var entryNodeId = agentResult.Value.Graph.EntryNode;
 
-        return Task.Run(
+        return Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Run(
+            "agent.resume",
             async () =>
             {
                 try
                 {
                     var result = await standaloneAgent.RunAsync(agentResult.Value, args, run, CancellationToken.None).ConfigureAwait(false);
-                    await ReportTurnOutcomeAsync(run.RunId, agentId, entryNodeId, executionId, streamId, progress.Input, result, CancellationToken.None).ConfigureAwait(false);
+                    if (run.ParentRunId is null)
+                        await ReportTurnOutcomeAsync(run.RunId, agentId, entryNodeId, executionId, streamId, progress.Input, result, CancellationToken.None).ConfigureAwait(false);
+                    else
+                    {
+                        // Called by another run: how its turn ends is its own run's; the run that called it is taken up next and
+                        // reads it there, and the execution ends with its top run, not here.
+                        var outcome = AgentExecutable.ResultOf(result, agentResult.Value);
+                        await ChildRunLedger.SetOutcomeAsync(runRepository, run.RunId, outcome, CancellationToken.None).ConfigureAwait(false);
+                        if (outcome.Status == ExecutableStatus.Completed)
+                            await AgentProgressWriter.SetPayloadAsync(runRepository, run.RunId, progress.Input, outcome.Content, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch (RunPausedException)
+                {
+                    // Paused durably again: its conversation is saved, it goes on from there when taken up again.
+                    run.SetStatus(RunStatus.Paused);
+                    if (runRepository is not null)
+                        await runRepository.AddAsync(run, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     logger?.LogError(ex, "Agent HIL resume failed for run {RunId} (agent {AgentId}).", run.RunId, agentId);
-                    await ReportFailureAsync(run.RunId, agentId, executionId, streamId, ex, CancellationToken.None).ConfigureAwait(false);
+                    // Called by another run: its run fails, and the run that called it fails in its turn when it reads it.
+                    if (run.ParentRunId is null)
+                        await ReportFailureAsync(run.RunId, agentId, executionId, streamId, ex, CancellationToken.None).ConfigureAwait(false);
+                    else
+                        await ChildRunLedger.SetStateAsync(runRepository, run.RunId, RunStatus.Failed, ex.Message, CancellationToken.None).ConfigureAwait(false);
                 }
             },
             CancellationToken.None

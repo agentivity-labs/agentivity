@@ -16,4 +16,20 @@ public interface IExecutionRecordStore : IStore<ExecutionRecord>
 
     /// <summary>Lists every record currently in one of <paramref name="states"/> (e.g. "active", "paused", "failed") — generalizes <see cref="ListActiveAsync"/>.</summary>
     ValueTask<IReadOnlyList<ExecutionRecord>> ListByStatesAsync(IReadOnlyCollection<string> states, CancellationToken ct = default);
+
+    /// <summary>
+    /// The records <paramref name="query"/> keeps: in one of its states (any when none), started from <see cref="ExecutionQuery.From"/>
+    /// and before <see cref="ExecutionQuery.To"/>. A store with a database looks for them there; the others read them all.
+    /// </summary>
+    async ValueTask<IReadOnlyList<ExecutionRecord>> ListAsync(ExecutionQuery query, CancellationToken ct = default) =>
+        [.. (query.States is { Count: > 0 } states ? await ListByStatesAsync(states, ct).ConfigureAwait(false) : await FindAllAsync(ct).ConfigureAwait(false)).Where(query.Keeps)];
+}
+
+/// <summary>What executions are looked for: by state, by when they were started (from, included; to, excluded).</summary>
+public sealed record ExecutionQuery(IReadOnlyCollection<string>? States = null, DateTimeOffset? From = null, DateTimeOffset? To = null)
+{
+    public bool Keeps(ExecutionRecord record) =>
+        (States is not { Count: > 0 } || States.Contains(record.State, StringComparer.OrdinalIgnoreCase))
+        && (From is not { } from || record.CreatedAt >= from)
+        && (To is not { } to || record.CreatedAt < to);
 }

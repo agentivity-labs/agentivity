@@ -49,7 +49,7 @@ public abstract class AgentStep
             return window;
         }
 
-        var transcriptBlock = $"Résumé de la conversation jusqu'ici :\n\n{transcript}";
+        var transcriptBlock = $"Summary of the conversation so far:\n\n{transcript}";
         var systemContent = hasLeadingSystemMessage ? $"{messages[0].Content}\n\n{transcriptBlock}" : transcriptBlock;
         window.Insert(0, new LlmChatMessage("system", systemContent));
         return window;

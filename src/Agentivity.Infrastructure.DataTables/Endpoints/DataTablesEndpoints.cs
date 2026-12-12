@@ -2,6 +2,7 @@ using Agentivity.Domain.DataTables;
 using Agentivity.Infrastructure.DataTables.Domain;
 using Agentivity.Infrastructure.DataTables.Runtime;
 using Agentivity.Infrastructure.Http;
+using Agentivity.Infrastructure.Identity;
 using Agentivity.Infrastructure.Repository.Entities;
 using Agentivity.Infrastructure.Storage.Workspace;
 using Microsoft.AspNetCore.Builder;
@@ -46,7 +47,11 @@ public static class DataTablesEndpoints
                 return Results.Ok(items);
             }
         )
-            .WithSummary("List the Data Tables of a folder");
+            .WithSummary("List the Data Tables of a folder")
+            .WithName("ListDataTables")
+            .WithTags("Data Tables")
+            .WithExamples(response: """[{"id":"5b3c1f0e-8a2d-4c6e-9f10-2a7d4e8b9c01","name":"Orders","role":null,"tags":[],"columns":[{"name":"customer","type":"text","required":true,"default":null},{"name":"amount","type":"number","required":false,"default":null},{"name":"paid","type":"boolean","required":false,"default":false}],"createdAt":"2026-11-23T10:45:58.08+00:00","updatedAt":"2026-11-23T10:45:58.08+00:00"}]""")
+            .ForApps(AppAccess.Assets);
 
         v1.MapGet(
             "/datatables/{id}",
@@ -56,7 +61,12 @@ public static class DataTablesEndpoints
                 return result.IsSuccess && result.Value is not null ? Results.Ok(result.Value) : ApiEndpointHelpers.ApiNotFound(code: "datatable_not_found", userMessage: "This Data Table could not be found.", detail: result.Error ?? $"Data Table '{id}' not found.", context: new { id });
             }
         )
-            .WithSummary("Get the definition of a Data Table");
+            .WithSummary("Get the definition of a Data Table")
+            .WithName("GetDataTable")
+            .WithTags("Data Tables")
+            .WithExamples(response: """{"id":"5b3c1f0e-8a2d-4c6e-9f10-2a7d4e8b9c01","name":"Orders","role":null,"tags":[],"columns":[{"name":"customer","type":"text","required":true,"default":null},{"name":"amount","type":"number","required":false,"default":null},{"name":"paid","type":"boolean","required":false,"default":false}],"createdAt":"2026-11-23T10:45:58.08+00:00","updatedAt":"2026-11-23T10:45:58.08+00:00"}""")
+            .Fails(404, "datatable_not_found", "There is no Data Table with this id in the space.")
+            .ForApps(AppAccess.Assets);
 
         // Create or update a Data Table's schema (columns). Row data is managed separately below.
         v1.MapPut(
@@ -71,6 +81,12 @@ public static class DataTablesEndpoints
                 var effective = string.Equals(entity.Id, id, StringComparison.Ordinal)
                     ? entity
                     : new DataTableEntity(id, entity.Name) { Columns = entity.Columns, Role = entity.Role, Tags = entity.Tags };
+
+                // A column whose default is not of its type is said at once, naming it.
+                if (WhyColumnsAreWrong(effective.Columns) is { } wrong)
+                {
+                    return ApiEndpointHelpers.ApiValidationError(code: "datatable_column_invalid", userMessage: wrong, detail: wrong, context: new { id });
+                }
 
                 // The rows of a table already there must fit the new schema, or they would no longer be readable: such a schema is refused.
                 if ((await repo.GetAsync(id, ct).ConfigureAwait(false)).IsSuccess && await rowStore.WhyRowsDoNotFitAsync(id, effective.Columns, ct).ConfigureAwait(false) is { } misfit)
@@ -270,6 +286,78 @@ public static class DataTablesEndpoints
 
     // ── Rows (runtime data, separate from the versioned schema entity) ───────
 
+    private static string? WhyColumnsAreWrong(IReadOnlyList<DataTableColumn>? columns)
+    {
+        var reasons = new List<string>();
+        foreach (var column in columns ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(column.Name))
+            {
+                reasons.Add("A column has no name.");
+            }
+            else if (column.Default is not null && column.WhyNotValid(column.Default) is { } why)
+            {
+                reasons.Add($"Its default does not fit: {why}");
+            }
+        }
+
+        return reasons.Count == 0 ? null : string.Join(" ", reasons);
+    }
+
+    // The fields every row has, whatever its table: its other fields are its columns.
+    private static readonly string[] RowFields = ["id", "createdAt", "updatedAt"];
+
+    private const string RowBody =
+        "The body is a JSON object with one value per column, named as the column is: {\"customer\": \"Acme\", \"amount\": 120.5, \"paid\": true, \"tags\": [\"urgent\", \"b2b\"]}. " +
+        "Send it with Content-Type: application/json. A Text column takes text, a Number column a number, a Boolean column true or false, a TextList column a list of texts. " +
+        "A column the table does not have is refused (400 datatable_row_invalid), as is a value that is not of its column's type; id, createdAt and updatedAt are set by the table.";
+
+    // The row a request sends, or why it cannot be read: told in words, never a bare 400 or 415.
+    private static async Task<(Dictionary<string, object?>? Row, IResult? Refused)> ReadRowAsync(HttpRequest request, CancellationToken ct)
+    {
+        if (!request.HasJsonContentType())
+        {
+            var given = string.IsNullOrWhiteSpace(request.ContentType) ? "no Content-Type" : $"Content-Type '{request.ContentType}'";
+            return (null, ApiEndpointHelpers.ApiError(StatusCodes.Status415UnsupportedMediaType, "datatable_row_not_json", $"A row is sent as JSON, with Content-Type: application/json (this request has {given}).", $"Expected application/json, got {given}."));
+        }
+
+        System.Text.Json.JsonDocument document;
+        try
+        {
+            document = await System.Text.Json.JsonDocument.ParseAsync(request.Body, cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            var where = ex.LineNumber is { } line ? $" (line {line + 1}, position {(ex.BytePositionInLine ?? 0) + 1})" : string.Empty;
+            return (null, ApiEndpointHelpers.ApiValidationError("datatable_row_bad_json", $"The body is not valid JSON{where}. A row is a JSON object, such as {{\"customer\": \"Acme\", \"amount\": 120}}.", ex.Message));
+        }
+
+        using (document)
+        {
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+            {
+                return (null, ApiEndpointHelpers.ApiValidationError("datatable_row_bad_json", $"A row is a JSON object, one value per column, such as {{\"customer\": \"Acme\", \"amount\": 120}}; this body is {Describe(document.RootElement.ValueKind)}.", $"Expected a JSON object, got {document.RootElement.ValueKind}."));
+            }
+
+            var row = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                row[property.Name] = DataTableColumn.Plain(property.Value.Clone());
+            }
+
+            return (row, null);
+        }
+    }
+
+    private static string Describe(System.Text.Json.JsonValueKind kind) => kind switch
+    {
+        System.Text.Json.JsonValueKind.Array => "a list",
+        System.Text.Json.JsonValueKind.String => "a text",
+        System.Text.Json.JsonValueKind.Number => "a number",
+        System.Text.Json.JsonValueKind.Null => "null",
+        _ => "true or false",
+    };
+
     private static void MapRows(IEndpointRouteBuilder endpoints)
     {
         var v1 = endpoints.MapV1();
@@ -313,25 +401,52 @@ public static class DataTablesEndpoints
                 return Results.Ok(found.Rows.Select(r => r.ToDictionary()));
             }
         )
-            .WithSummary("Search the rows of a Data Table");
+            .WithSummary("Search the rows of a Data Table")
+            .WithName("SearchDataTableRows")
+            .WithTags("Data Tables")
+            .WithExamples(response: """[{"id":1,"createdAt":"2026-11-23T10:45:58.16Z","updatedAt":"2026-11-23T10:45:58.16Z","customer":"Acme","amount":120,"paid":false}]""", open: RowFields)
+            .Fails(400, "datatable_query_invalid", "The filter or the order cannot be read.")
+            .Fails(404, "datatable_not_found", "There is no Data Table with this id in the space.")
+            .ForApps(AppAccess.Assets);
 
         v1.MapPost(
             "/datatables/{id}/rows",
-            async (string id, Dictionary<string, object?> data, [FromServices] DataTableRowStore rowStore, CancellationToken ct) =>
+            async (string id, HttpRequest request, [FromServices] DataTableRowStore rowStore, CancellationToken ct) =>
             {
+                var (data, refused) = await ReadRowAsync(request, ct).ConfigureAwait(false);
+                if (refused is not null)
+                {
+                    return refused;
+                }
+
                 var table = await rowStore.OpenAsync(id, ct).ConfigureAwait(false);
-                var row = await table.InsertAsync(DataTableRowStore.NormalizeRow(data), ct).ConfigureAwait(false);
+                var row = await table.InsertAsync(data!, ct).ConfigureAwait(false);
                 return Results.Ok(row.ToDictionary());
             }
         )
-            .WithSummary("Add a row to a Data Table");
+            .WithSummary("Add a row to a Data Table")
+            .WithName("AddDataTableRow")
+            .WithTags("Data Tables")
+            .WithExamples(request: """{"customer":"Acme","amount":120}""", response: """{"id":1,"createdAt":"2026-11-23T10:45:58.16Z","updatedAt":"2026-11-23T10:45:58.16Z","customer":"Acme","amount":120,"paid":false}""", open: RowFields)
+            .Fails(400, "datatable_row_invalid", "A column the table does not have, a required column without a value, or a value not of its column's type.")
+            .Fails(400, "datatable_row_bad_json", "The body is not a JSON object.")
+            .Fails(404, "datatable_not_found", "There is no Data Table with this id in the space.")
+            .Fails(415, "datatable_row_not_json", "The body is not sent as application/json.")
+            .WithDescription(RowBody)
+            .ForApps(AppAccess.Assets);
 
         v1.MapPut(
             "/datatables/{id}/rows/{rowId:long}",
-            async (string id, long rowId, Dictionary<string, object?> data, [FromServices] DataTableRowStore rowStore, CancellationToken ct) =>
+            async (string id, long rowId, HttpRequest request, [FromServices] DataTableRowStore rowStore, CancellationToken ct) =>
             {
+                var (data, refused) = await ReadRowAsync(request, ct).ConfigureAwait(false);
+                if (refused is not null)
+                {
+                    return refused;
+                }
+
                 var table = await rowStore.OpenAsync(id, ct).ConfigureAwait(false);
-                var row = await table.UpdateAsync(rowId, DataTableRowStore.NormalizeRow(data), ct).ConfigureAwait(false);
+                var row = await table.UpdateAsync(rowId, data!, ct).ConfigureAwait(false);
                 if (row is null)
                 {
                     return ApiEndpointHelpers.ApiNotFound(code: "datatable_row_not_found", userMessage: "This row could not be found.", detail: $"Row '{rowId}' not found in Data Table '{id}'.", context: new { id, rowId });
@@ -340,7 +455,16 @@ public static class DataTablesEndpoints
                 return Results.Ok(row.ToDictionary());
             }
         )
-            .WithSummary("Update a row of a Data Table");
+            .WithSummary("Update a row of a Data Table")
+            .WithName("UpdateDataTableRow")
+            .WithTags("Data Tables")
+            .WithExamples(request: """{"paid":true}""", response: """{"id":1,"createdAt":"2026-11-23T10:45:58.16Z","updatedAt":"2026-11-23T10:45:58.16Z","customer":"Acme","amount":120,"paid":true}""", open: RowFields)
+            .Fails(400, "datatable_row_invalid", "A column the table does not have, or a value not of its column's type.")
+            .Fails(400, "datatable_row_bad_json", "The body is not a JSON object.")
+            .Fails(404, "datatable_row_not_found", "There is no row with this id in the table.")
+            .Fails(415, "datatable_row_not_json", "The body is not sent as application/json.")
+            .WithDescription(RowBody + " Only the columns named are changed; the others keep their values.")
+            .ForApps(AppAccess.Assets);
 
         v1.MapDelete(
             "/datatables/{id}/rows/{rowId:long}",
@@ -356,7 +480,12 @@ public static class DataTablesEndpoints
                 return Results.Ok(new { status = "deleted" });
             }
         )
-            .WithSummary("Delete a row of a Data Table");
+            .WithSummary("Delete a row of a Data Table")
+            .WithName("DeleteDataTableRow")
+            .WithTags("Data Tables")
+            .WithExamples(response: """{"status":"deleted"}""")
+            .Fails(404, "datatable_row_not_found", "There is no row with this id in the table.")
+            .ForApps(AppAccess.Assets);
     }
 }
 

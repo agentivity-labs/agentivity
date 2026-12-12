@@ -27,7 +27,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IWorkspaceStoreContribution>(sp =>
         {
             var provisioner = sp.GetRequiredService<IWorkspaceProvisioner>();
-            var store = provisioner.CreateStore(storagePath, new WorkspaceDomainTypes(["agent", "team"], SpaceScoped: true));
+            var store = provisioner.CreateStore(storagePath, new WorkspaceDomainTypes(["agent", "team"], SpaceScoped: true, Domain: WorkspaceDomainTypes.Library));
             var versionStorePath = Path.Combine(Path.GetDirectoryName(storagePath) ?? storagePath, ".versions");
             var versionStore = provisioner.CreateVersionStore(versionStorePath, store);
             return new WorkspaceStoreContribution(["agent", "team"], store, versionStore);
@@ -81,7 +81,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<IEntityRepository<Agentivity.Infrastructure.Workflows.WorkflowEntity>>(),
             sp.GetRequiredService<Agentivity.Infrastructure.Workflow.Services.CredentialsManagement.CredentialsService>(),
             sp.GetServices<Agentivity.Infrastructure.Templates.ITemplateDataTableSource>(),
-            sp.GetServices<Agentivity.Infrastructure.Templates.ITemplateKnowledgeBaseSource>()
+            sp.GetServices<Agentivity.Infrastructure.Templates.ITemplateKnowledgeBaseSource>(),
+            sp.GetService<Agentivity.Infrastructure.Hosting.IScheduleBook>()
         ));
 
         // Draws the cover of a Template in the house style, with the user's image model.
@@ -98,7 +99,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<IEntityRepository<Agentivity.Infrastructure.Workflows.WorkflowEntity>>(),
             sp.GetRequiredService<Agentivity.Infrastructure.Agentic.Library.LlmConnectionReplacer>(),
             sp.GetService<Agentivity.Infrastructure.Templates.ITemplateDataTableSink>(),
-            sp.GetService<Agentivity.Infrastructure.Templates.ITemplateKnowledgeBaseSink>()
+            sp.GetService<Agentivity.Infrastructure.Templates.ITemplateKnowledgeBaseSink>(),
+            sp.GetService<Agentivity.Infrastructure.Hosting.IScheduleBook>()
         ));
 
         // Feature declaration — separate from infra wiring.

@@ -96,6 +96,9 @@ public sealed class WorkspaceAgenticRepository : IAgenticRepository
         if (Validation.TeamMemberPresentation.Validate(entry) is { } presentationError)
             return OperationResult<TeamEntity>.Failure(presentationError);
 
+        if (entry.MaxAgentIterations is < 1)
+            return OperationResult<TeamEntity>.Failure("The maximum number of steps of a team must be at least 1.");
+
         // Members is not `init` on TeamEntity (set only via its constructor) — rebuild the
         // instance to inject resolved display names, exactly as before this repository was
         // generalized. CreatedAt/UpdatedAt are left for WorkspaceEntityRepository's own touch.
@@ -112,6 +115,7 @@ public sealed class WorkspaceAgenticRepository : IAgenticRepository
             // base field it wants to keep, and this one had silently dropped Tags.
             Tags = entry.Tags,
             GroupColors = Validation.TeamMemberPresentation.NormalizeGroupColors(entry),
+            MaxAgentIterations = entry.MaxAgentIterations,
             CreatedAt = entry.CreatedAt,
             UpdatedAt = entry.UpdatedAt,
         };

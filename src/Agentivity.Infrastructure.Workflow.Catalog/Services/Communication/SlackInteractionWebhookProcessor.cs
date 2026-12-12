@@ -10,15 +10,13 @@ namespace Agentivity.Infrastructure.Workflow.Catalog.Services.Communication;
 public sealed class SlackInteractionWebhookProcessor
 {
     private readonly InteractionStore _interactionStore;
-    private readonly WorkflowEngine _workflowEngine;
     private readonly CredentialsService _credentialsService;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<SlackInteractionWebhookProcessor> _logger;
 
-    public SlackInteractionWebhookProcessor(InteractionStore interactionStore, WorkflowEngine workflowEngine, CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILogger<SlackInteractionWebhookProcessor> logger)
+    public SlackInteractionWebhookProcessor(InteractionStore interactionStore, CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILogger<SlackInteractionWebhookProcessor> logger)
     {
         _interactionStore = interactionStore ?? throw new ArgumentNullException(nameof(interactionStore));
-        _workflowEngine = workflowEngine ?? throw new ArgumentNullException(nameof(workflowEngine));
         _credentialsService = credentialsService ?? throw new ArgumentNullException(nameof(credentialsService));
         _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -82,6 +80,16 @@ public sealed class SlackInteractionWebhookProcessor
             return SlackWebhookProcessResult.Ignored("no_matching_interaction");
         }
 
+        // Several questions wait in one channel: a reply in a thread answers the question of that thread.
+        if (matches.Count > 1)
+        {
+            var inThread = matches.Where(match => string.Equals(GetInteractionRequestMetadataString(match.Request.Metadata, "slack.thread_ts"), inboundMessage.ExternalConversationId, StringComparison.Ordinal)).ToList();
+            if (inThread.Count > 0)
+            {
+                matches = inThread;
+            }
+        }
+
         if (matches.Count > 1)
         {
             return SlackWebhookProcessResult.Failed("Slack inbound message matched multiple pending interactions. Reply in the correct thread or include the explicit request id.");
@@ -90,8 +98,7 @@ public sealed class SlackInteractionWebhookProcessor
         (InteractionRequest Request, InteractionResponse Response) match = matches[0];
         await _interactionStore.SaveResponseAsync(match.Response, cancellationToken).ConfigureAwait(false);
 
-        SuspendedRunContext? suspended = await _workflowEngine.ProvideInteractionResponseAsync(match.Request.RunId, match.Response, cancellationToken).ConfigureAwait(false);
-        return suspended is null ? SlackWebhookProcessResult.Failed("Workflow is not in WaitingForInput state or has already been resumed.") : SlackWebhookProcessResult.Resumable(match.Request.RunId, match.Request.Id, suspended);
+        return SlackWebhookProcessResult.Resumable(match.Request.RunId, match.Request.Id, match.Response);
     }
 
     private static bool TryCreateSlackInboundMessage(JsonElement root, out InteractionChannelInboundMessage inboundMessage, out string ignoredReason)
@@ -168,7 +175,7 @@ public sealed class SlackInteractionWebhookProcessor
     }
 }
 
-public sealed record SlackWebhookProcessResult(SlackWebhookProcessOutcome Outcome, string? ChallengeText, string? Reason, string? Error, Guid? RunId, Guid? RequestId, SuspendedRunContext? SuspendedContext)
+public sealed record SlackWebhookProcessResult(SlackWebhookProcessOutcome Outcome, string? ChallengeText, string? Reason, string? Error, Guid? RunId, Guid? RequestId, InteractionResponse? Response)
 {
     public static SlackWebhookProcessResult Challenge(string challenge) => new(SlackWebhookProcessOutcome.Challenge, challenge, null, null, null, null, null);
 
@@ -178,7 +185,7 @@ public sealed record SlackWebhookProcessResult(SlackWebhookProcessOutcome Outcom
 
     public static SlackWebhookProcessResult Failed(string error) => new(SlackWebhookProcessOutcome.Failed, null, null, error, null, null, null);
 
-    public static SlackWebhookProcessResult Resumable(Guid runId, Guid requestId, SuspendedRunContext suspendedContext) => new(SlackWebhookProcessOutcome.Resumable, null, null, null, runId, requestId, suspendedContext);
+    public static SlackWebhookProcessResult Resumable(Guid runId, Guid requestId, InteractionResponse response) => new(SlackWebhookProcessOutcome.Resumable, null, null, null, runId, requestId, response);
 }
 
 public enum SlackWebhookProcessOutcome

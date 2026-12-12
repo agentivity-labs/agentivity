@@ -1,3 +1,4 @@
+using Agentivity.Infrastructure.Core.Llm.Usage;
 using Agentivity.Infrastructure.Workflow.Services.CredentialsManagement;
 using Microsoft.Extensions.Logging;
 
@@ -7,7 +8,7 @@ namespace Agentivity.Infrastructure.Core.Llm;
 /// Resolves a model client from a credential stored in the credential store: <c>api_key</c>, <c>model</c>, and <c>base_url</c>
 /// when the connection names its own address.
 /// </summary>
-public sealed class LlmClientFactory(CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILoggerFactory loggerFactory) : ILlmClientFactory
+public sealed class LlmClientFactory(CredentialsService credentialsService, IHttpClientFactory httpClientFactory, ILoggerFactory loggerFactory, ILlmUsageMeter? meter = null) : ILlmClientFactory
 {
     /// <summary>The wire format a provider speaks: Claude and Gemini each have their own, everything else is OpenAI's.</summary>
     public static LlmApiFlavor FlavorOf(string? templateId) =>
@@ -35,7 +36,7 @@ public sealed class LlmClientFactory(CredentialsService credentialsService, IHtt
             var secret = credential.GetField("secret_access_key") ?? throw new InvalidOperationException("The AWS Bedrock connection has no 'secret_access_key'.");
             var region = credential.GetField("region") ?? throw new InvalidOperationException("The AWS Bedrock connection has no 'region'.");
             var model = credential.GetField("model") ?? throw new InvalidOperationException("The AWS Bedrock connection names no model: add a 'model' to it.");
-            return new BedrockLlmClient(accessKey, secret, region, model, loggerFactory.CreateLogger<BedrockLlmClient>());
+            return new BedrockLlmClient(accessKey, secret, region, model, loggerFactory.CreateLogger<BedrockLlmClient>()) { Meter = meter };
         }
 
         return await CreateAsync(credentialId, modelOverride: null, FlavorOf(template), cancellationToken).ConfigureAwait(false);
@@ -55,6 +56,8 @@ public sealed class LlmClientFactory(CredentialsService credentialsService, IHtt
         var credentialModel = credential.GetField("model");
         var effectiveModel = modelOverride ?? credentialModel;
 
-        return LlmClient.Create(httpClientFactory, baseUrl, credential.GetField("api_key") ?? string.Empty, effectiveModel, loggerFactory.CreateLogger<LlmClient>(), flavor);
+        var client = LlmClient.Create(httpClientFactory, baseUrl, credential.GetField("api_key") ?? string.Empty, effectiveModel, loggerFactory.CreateLogger<LlmClient>(), flavor);
+        client.Meter = meter;
+        return client;
     }
 }

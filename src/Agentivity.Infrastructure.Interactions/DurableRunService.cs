@@ -43,7 +43,8 @@ public sealed class DurableRunService(
     IEnumerable<IResumableEngine> engines,
     IRepository<ExecutionContext, ExecutionRecord>? executionRepository = null,
     IRunRecordStore? recordStore = null,
-    ILogger<DurableRunService>? logger = null
+    ILogger<DurableRunService>? logger = null,
+    Agentivity.Infrastructure.Identity.MonthlyRuns? monthlyRuns = null
 )
 {
     // Backstop against a corrupt/cyclic persisted tree; deeper nesting is already rejected at run time.
@@ -61,9 +62,8 @@ public sealed class DurableRunService(
     private static bool IsWaiting(RunStatus status) => status is RunStatus.Paused or RunStatus.WaitingForInput;
 
     /// <summary>
-    /// What <paramref name="runId"/> was waiting for has come: the run that called it is taken up again and calls it again
-    /// (that run has everything needed to do so: what it was given, where it stands). A run with no parent is taken up
-    /// itself.
+    /// What <paramref name="runId"/> was waiting for has come: that run is taken up again, from what its run holds. Once it has
+    /// finished, the run that called it is taken up in its turn, and so on up to the root (see <see cref="TakeUpItsParentWhenDoneAsync"/>).
     /// </summary>
     private async ValueTask<RunResumeOutcome> TakeUpWhatWaitsForAsync(Guid runId, InteractionResponse? response, CancellationToken ct)
     {
@@ -71,17 +71,7 @@ public sealed class DurableRunService(
         if (waiting is null)
             return new RunResumeOutcome(false, $"Run '{runId}' is unknown (no live entry and no durable record).");
 
-        var run = waiting;
-        if (waiting.ParentRunId is not null)
-        {
-            var parent = await runRepository.FindAsync(waiting.ParentRunId, ct).ConfigureAwait(false);
-            if (parent is null)
-                logger?.LogWarning("Run tree is broken: parent {ParentRunId} of {RunId} has no entry/record — resuming from {RunId}.", waiting.ParentRunId, waiting.RunId, waiting.RunId);
-            else
-                run = parent;
-        }
-
-        return await ReenterAsync(run, response, IsWaiting, "not waiting for input", thenItsParent: true, ct).ConfigureAwait(false);
+        return await ReenterAsync(waiting, response, IsWaiting, "not waiting for input", thenItsParent: true, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -119,6 +109,95 @@ public sealed class DurableRunService(
             logger?.LogError(ex, "Taking up the parent of run {RunId} again failed.", run.RunId);
         }
     }
+
+    /// <summary>
+    /// Pauses the execution <paramref name="runId"/> is part of, durably: every run of its tree going on that can is asked to stop
+    /// at its next safe point (the deepest first, so that a run waiting on a child ends as a wait for that child), where each
+    /// stands is saved, and they end as <see cref="RunStatus.Paused"/>. A child that cannot (an agent at work for a team) goes to
+    /// the end of its turn, as any step in progress, and its parent stops once it has. Nothing waits in memory: the server may stop,
+    /// and <see cref="ResumePausedAsync"/> takes it up again from there. Refused, with nothing touched, when the top is not going
+    /// on or is of a kind that cannot be paused so.
+    /// </summary>
+    public async ValueTask<RunResumeOutcome> PauseAsync(Guid runId, CancellationToken ct = default)
+    {
+        var root = await BranchRootAsync(runId, ct).ConfigureAwait(false);
+        if (root is null)
+            return new RunResumeOutcome(false, $"Run '{runId}' is unknown (no live entry and no durable record).");
+        if (root.Status != RunStatus.Running)
+            return new RunResumeOutcome(false, $"Run '{root.RunId}' is not going on (status: {root.Status}).", root.RunId);
+
+        if (EngineOf(root) is not { SuspendsOnRequest: true })
+            return new RunResumeOutcome(false, $"This {root.Kind.ToString().ToLowerInvariant()} cannot be paused yet: it would have to wait in memory.", root.RunId);
+
+        // What goes on in the tree that can stop at a safe point, the deepest first.
+        var going = new List<(RunContext Run, IResumableEngine Engine)>();
+        foreach (var run in (await TreeAsync(root, ct).ConfigureAwait(false)).Where(r => r.Status == RunStatus.Running).Reverse())
+        {
+            if (EngineOf(run) is { SuspendsOnRequest: true } engine)
+                going.Add((run, engine));
+        }
+
+        foreach (var (run, engine) in going)
+            await engine.SuspendAsync(run, ct).ConfigureAwait(false);
+        logger?.LogInformation("Execution of run {RunId} asked to pause: {Count} run(s) stop at their next safe point.", root.RunId, going.Count);
+        return new RunResumeOutcome(true, RootRunId: root.RunId);
+    }
+
+    /// <summary>
+    /// Whether the execution <paramref name="runId"/> is part of can be paused durably (<see cref="PauseAsync"/>): its top is going
+    /// on and of a kind that can. False also when it is unknown.
+    /// </summary>
+    public async ValueTask<bool> PausesDurablyAsync(Guid runId, CancellationToken ct = default)
+    {
+        var root = await BranchRootAsync(runId, ct).ConfigureAwait(false);
+        return root is { Status: RunStatus.Running } && EngineOf(root) is { SuspendsOnRequest: true };
+    }
+
+    /// <summary>
+    /// Whether <paramref name="run"/> is paused durably (saved, nothing waiting in memory), so that it is taken up again through
+    /// <see cref="ResumePausedAsync"/>; false for a run held by a pause in memory, or not paused.
+    /// </summary>
+    public static bool IsPausedDurably(RunContext run) => run.Status == RunStatus.Paused && run.Control is not { IsPaused: true };
+
+    /// <summary>
+    /// Takes up a paused execution again (see <see cref="PauseAsync"/>), from where each of its runs stopped: its top run is
+    /// re-entered, and takes up its paused children in its turn. The same whether the server restarted meanwhile or not.
+    /// </summary>
+    public ValueTask<RunResumeOutcome> ResumePausedAsync(Guid runId, CancellationToken ct = default) =>
+        ReenterBranchRootAsync(runId, response: null, gate: static s => s is RunStatus.Paused, gateError: "not paused", ct);
+
+    // The top of the branch of `runId` (the run itself when it has no parent), or null when it is unknown.
+    private async ValueTask<RunContext?> BranchRootAsync(Guid runId, CancellationToken ct)
+    {
+        var entry = await runRepository.FindAsync(runId.ToString("D"), ct).ConfigureAwait(false);
+        for (var depth = 0; entry?.ParentRunId is not null && depth < MaxWalkDepth; depth++)
+        {
+            var parent = await runRepository.FindAsync(entry.ParentRunId, ct).ConfigureAwait(false);
+            if (parent is null)
+                break;
+            entry = parent;
+        }
+        return entry;
+    }
+
+    // The run and all its descendants, from the top down.
+    private async ValueTask<IReadOnlyList<RunContext>> TreeAsync(RunContext root, CancellationToken ct)
+    {
+        var tree = new List<RunContext> { root };
+        var level = new List<RunContext> { root };
+        for (var depth = 0; level.Count > 0 && depth < MaxWalkDepth; depth++)
+        {
+            var next = new List<RunContext>();
+            foreach (var run in level)
+                next.AddRange(runRepository is RunRepository repository ? await repository.GetChildRunsAsync(run.RunId, ct).ConfigureAwait(false) : []);
+            tree.AddRange(next);
+            level = next;
+        }
+        return tree;
+    }
+
+    private IResumableEngine? EngineOf(RunContext run) =>
+        engines.FirstOrDefault(e => string.Equals(e.Kind, run.Kind.ToString(), StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Manually re-enters a run interrupted by a crash/restart, from its last checkpoint
@@ -201,8 +280,11 @@ public sealed class DurableRunService(
         if (!gate(entry.Status))
             return new RunResumeOutcome(false, $"Run '{entry.RunId}' is {gateError} (status: {entry.Status}).", entry.RunId);
 
+        // A run is taken up by the engine of what it holds (an agent, a workflow, a team, the turn of a member of a team), or
+        // else by the engine of its kind.
         var entityKind = entry.Kind.ToString().ToLowerInvariant();
-        var engine = engines.FirstOrDefault(e => string.Equals(e.Kind, entityKind, StringComparison.OrdinalIgnoreCase));
+        var engine = engines.FirstOrDefault(e => string.Equals(e.Kind, entry.PayloadType, StringComparison.OrdinalIgnoreCase))
+            ?? engines.FirstOrDefault(e => string.Equals(e.Kind, entityKind, StringComparison.OrdinalIgnoreCase));
         if (engine is null)
             return new RunResumeOutcome(false, $"No resumable engine is registered for run kind '{entityKind}'.", entry.RunId);
 
@@ -232,7 +314,21 @@ public sealed class DurableRunService(
             await executionRepository!.AddAsync(executionCtx, ct).ConfigureAwait(false);
         }
 
-        var settled = await engine.ReenterAsync(entry, response, ct).ConfigureAwait(false);
+        // What goes on after the hand-off holds the server until it has settled: a run taken up again is work, watched or not.
+        var going = Agentivity.Infrastructure.Hosting.InactivityCoordinator.Current.Busy("resume");
+        Task settled;
+        try
+        {
+            // The one door of every run taken up again: what it does from here goes with this owner, however long it lasts.
+            using (Agentivity.Infrastructure.Core.Llm.Usage.LlmCallScope.Continue(entry))
+                settled = await engine.ReenterAsync(entry, response, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            going.Dispose();
+            throw;
+        }
+        _ = settled.ContinueWith(_ => going.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         if (isTop)
             _ = SetItsExecutionWhenSettledAsync(entry, executionCtx!, settled);
         if (thenItsParent)
@@ -260,6 +356,7 @@ public sealed class DurableRunService(
         {
             var now = await runRepository.FindAsync(run.RunId, CancellationToken.None).ConfigureAwait(false) ?? run;
             execution.SetState(ExecutionContext.StateOf(now.Status));
+            await ExecutionJobs.SettleAsync(now, execution, monthlyRuns, CancellationToken.None).ConfigureAwait(false);
             await executionRepository!.AddAsync(execution, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)

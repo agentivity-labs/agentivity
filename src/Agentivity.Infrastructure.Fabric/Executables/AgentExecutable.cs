@@ -225,7 +225,8 @@ public sealed class AgentExecutable : IExecutable
         // Skip publishing a handoff turn's Response here — it's the team_handoff "message" argument
         // (AgentManifest.cs:421). TeamAgent.ExecuteAsync delivers it separately, right after it gets
         // this result back and knows the routing decision — delivering it here too would double it.
-        var isHandoffTurn = agentResult.OrchestrationHint is not null;
+        // An action with no target (a teammate's question answered) is a turn inside the team as well: never published.
+        var isHandoffTurn = agentResult.OrchestrationHint is not null || agentResult.OrchestrationAction is not null;
         if (hilProxy.IsEnabled && !string.IsNullOrWhiteSpace(agentResult.Response) && !suppressDirectMessageEvent && !isIterationLimitFallback && !isHandoffTurn)
         {
             // Same mechanism used for interact_with_human deliveries and HIL suspend/resume

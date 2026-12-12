@@ -31,6 +31,17 @@ public sealed partial class WorkflowEngine
     // Maps runId → workflowId so Notify can pass the correct DefinitionId to the event bus.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _runWorkflowIds = new(StringComparer.OrdinalIgnoreCase);
 
+    // The graph of each run going on, so that it can be asked to suspend (a durable pause).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, GraphId> _graphsGoingOn = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Asks the run, going on, to pause durably: its graph starts no step, lets those in progress finish, and the run ends
+    /// <see cref="RunStatus.Paused"/>, where it stands saved like a wait; it is taken up again from there (see
+    /// <see cref="TakeUpWaitingRunAsync"/>). Nothing to do for a run that is not going on.
+    /// </summary>
+    public ValueTask SuspendAsync(string runId) =>
+        _graphsGoingOn.TryGetValue(runId, out var graphId) ? _graphHost.SuspendAsync(graphId) : ValueTask.CompletedTask;
+
     private readonly WorkflowService _workflowService;
     private readonly INodeFactory _nodeFactory;
     private readonly ILogger<WorkflowEngine> _logger;
@@ -147,6 +158,39 @@ public sealed partial class WorkflowEngine
 
     /// <summary>A new node of the type, free to be changed or thrown away (e.g. to reconfigure its inputs at design time).</summary>
     public Node? CreateNode(string nodeType) => _nodeFactory.TryCreate(nodeType, out Node node) ? node : null;
+
+    /// <summary>
+    /// Runs one step of a waiting workflow on its own, for its own run (<see cref="WorkflowStepRun"/>): built again from the
+    /// workflow's definition and the state the workflow keeps while it waits at that step, exactly as the workflow builds it. The
+    /// workflow is not moved: it is taken up after the step, and reads what the step gave. The state is a copy.
+    /// </summary>
+    public async ValueTask<NodeResult> RunStepOnItsOwnAsync(string workflowRunId, WorkflowStepRun step, CancellationToken cancellationToken = default)
+    {
+        var workflowRun = GetRun(workflowRunId) ?? throw new InvalidOperationException($"The workflow run '{workflowRunId}' of step '{step.NodeId}' is not known.");
+        var definition = await _workflowService.GetByIdAsync(step.WorkflowId, cancellationToken).ConfigureAwait(false) ?? throw new InvalidOperationException($"Workflow '{step.WorkflowId}' of step '{step.NodeId}' not found.");
+        var nodeDef = definition.FindNode(step.NodeId) ?? throw new InvalidOperationException($"Workflow '{definition.Name}' has no step '{step.NodeId}' any more.");
+        var state = workflowRun.Payload is { } payload ? WorkflowStateSerializer.DeserializeState(WorkflowProgress.FromRecord(payload).State) : throw new InvalidOperationException($"The workflow run '{workflowRunId}' keeps no state to take its step '{step.NodeId}' up from.");
+
+        var config = new NodeConfig(definition, nodeDef, state);
+        config.ResolveAll();
+        var services = new WorkflowRunServices(
+            runId: Guid.Parse(workflowRunId),
+            checkpointAsync: async ct =>
+            {
+                if (workflowRun.Control is { } control)
+                    await control.CheckpointAsync(ct).ConfigureAwait(false);
+            },
+            publishStatus: _ => { },
+            updateTrace: _ => { },
+            telemetryEmitter: _telemetryEmitter,
+            logger: _logger,
+            executionId: workflowRun.Execution.ExecutionId,
+            streamId: workflowRun.Execution.StreamId,
+            callNumber: step.CallNumber,
+            run: workflowRun
+        );
+        return await _nodeFactory.Create(nodeDef.NodeType).ExecuteAsync(config, services, cancellationToken).ConfigureAwait(false);
+    }
 
     // ──────────────────────────────────────────────────────────────────────
     // Public execute entry points
@@ -301,12 +345,13 @@ public sealed partial class WorkflowEngine
     /// </summary>
     public async ValueTask<SuspendedRunContext?> TakeUpWaitingRunAsync(Guid runId, InteractionResponse? response, CancellationToken cancellationToken = default)
     {
-        // Atomically transition WaitingForInput → Running
+        // Atomically transition WaitingForInput (or Paused: a durable pause is saved like a wait) → Running
         var entry = GetRun(runId.ToString("D"));
-        if (entry is null || entry.Status != RunStatus.WaitingForInput)
+        if (entry is null || entry.Status is not (RunStatus.WaitingForInput or RunStatus.Paused))
         {
             return null;
         }
+        var stoppedAs = entry.Status;
 
         SetRunState(runId.ToString("D"), RunStatus.Running);
 
@@ -318,7 +363,7 @@ public sealed partial class WorkflowEngine
         if (workflowId is null || entry.Payload is not { } payload)
         {
             _logger.LogWarning("Suspended run {RunId} has no progress payload", runId);
-            SetRunState(runId.ToString("D"), RunStatus.WaitingForInput);
+            SetRunState(runId.ToString("D"), stoppedAs);
             Notify(runId, WorkflowRunStreamNotifications.RunUpdated(runId, reason: "waiting_for_input_restored", state: WorkflowRunState.WaitingForInput.ToString()));
             return null;
         }
@@ -355,7 +400,14 @@ public sealed partial class WorkflowEngine
 
         try
         {
-            return await ResumeExecutionLoopAsync(runId, suspended.Definition, suspended.State, suspended.ExecutedNodes, suspended.VisitedNodes, suspended.Pending, suspended.RemainingPredecessors, runControl, suspended.SuspendedNodeId, cancellationToken, parentContext).ConfigureAwait(false);
+            try
+            {
+                return await ResumeExecutionLoopAsync(runId, suspended.Definition, suspended.State, suspended.ExecutedNodes, suspended.VisitedNodes, suspended.Pending, suspended.RemainingPredecessors, runControl, suspended.SuspendedNodeId, cancellationToken, parentContext).ConfigureAwait(false);
+            }
+            finally
+            {
+                _graphsGoingOn.TryRemove(runId.ToString("D"), out _);
+            }
         }
         catch (Exception ex)
         {
@@ -365,7 +417,7 @@ public sealed partial class WorkflowEngine
         }
         finally
         {
-            var isSuspended = GetRun(runId.ToString("D"))?.Status == RunStatus.WaitingForInput;
+            var isSuspended = GetRun(runId.ToString("D"))?.Status is RunStatus.WaitingForInput or RunStatus.Paused;
             if (!isSuspended)
             {
                 runControl.Dispose();
